@@ -402,19 +402,22 @@ protected:
 		// the follower's measured torque times handScale, in place of what the
 		// position controller and the wrist force channel deliver. J8's
 		// partner turns about the tool axis, on which the grasp point lies.
-		double want[3] = {0.0, 0.0, 0.0}, delivered[3] = {0.0, 0.0, 0.0};
+		// The sensed torque passes a deadzone, and the correction is limited
+		// to a slack plus the sensed torque's size: lib/hand_reflect.h.
+		double want[3] = {0.0, 0.0, 0.0}, delivered[3] = {0.0, 0.0, 0.0}, handLimit[3] = {0.0, 0.0, 0.0};
 		if (measured && pidIn.valueDefined()) {
 			const jt_type& pid = pidIn.getValue();
 			for (int k = 0; k < 2; ++k) {
 				const int s = wrist.source[k];
 				if (s >= 0) {
-					want[k] = handScale * -wrist.sign[k] * theirWristExt[k];
+					want[k] = handScale * -wrist.sign[k] * hand_reflect::deadzone(theirWristExt[k]);
 					delivered[k] = pid[s] + wristFf[k];
+					handLimit[k] = hand_reflect::allowed(wristFiltered[k], HAND_LIMIT);
 				}
 			}
 		}
 		double handOut[3];
-		handCorrection.step(want, delivered, handGain, HAND_FILTER, period, HAND_LIMIT, handOut);
+		handCorrection.step(want, delivered, handGain, HAND_FILTER, period, handLimit, handOut);
 		for (int k = 0; k < 3; ++k) {
 			handFf[k] = 0.0;
 			const int s = wrist.source[k];
@@ -597,7 +600,7 @@ private:
 	static constexpr double WRIST_RISE_TIME = 0.5;        // s of measured torques to full use
 	static constexpr double WRIST_FALL_TIME = 0.25;       // s to none without them
 	static constexpr double HAND_FILTER = 1.0;            // Hz, the wrist load scaling (lib/hand_reflect.h)
-	static constexpr double HAND_LIMIT = 3.0;             // Nm it adds on a wrist joint, at most
+	static constexpr double HAND_LIMIT = 3.0;             // Nm it adds on a wrist joint, whatever is measured
 	double wristForceGain[3];   // J6-J8 (setWristForce())
 	double wristForceCutoff, wristDeadzone;
 	double wristDeadband;       // rad (setWristDeadband())

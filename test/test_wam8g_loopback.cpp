@@ -1170,32 +1170,60 @@ void testHandReflect(int port) {
 	check(p.leader.isLinked() && p.follower.isLinked(), "hand: linked");
 	for (int k = 0; k < 3; ++k) check(leaderTorque.value[5 + k] == 0.0, "hand: sensor not in use: nothing added, the coupling as it is");
 
-	// In use, nothing touching: the coupling's steady torque is taken out of J6 and J7.
+	// In use, nothing touching: the coupling's steady torque is taken out of
+	// J6 and J7, but no more of it than the slack: what is beyond could be the
+	// follower's wrist stopped by something the sensor does not see.
 	ft.startZero(0.1);
 	cycles(&p.lem, &p.fem, 5000);
 	check(ft.report().use == 1.0 && p.leader.getWristUse() == 1.0, "hand: the sensor is in use on both sides");
-	check(std::fabs(leaderTorque.value[5] + pid[5]) < 1e-5 && std::fabs(leaderTorque.value[6] + pid[6]) < 1e-5,
-	      "hand: free space: J6 and J7 settle on no torque");
+	check(std::fabs(leaderTorque.value[5] + pid[5]) < 1e-5, "hand: free space: J6's 0.40 Nm from the coupling is taken out");
+	check(std::fabs(leaderTorque.value[6] + pid[6] - (pid[6] + hand_reflect::SLACK)) < 1e-5,
+	      "hand: free space: of J7's 0.90 Nm only the slack is taken out");
 	check(leaderTorque.value[7] == 0.0, "hand: J8 is left alone");
 
-	// A push on the gripper: J6 and J7 settle on the measured wrist torque times the scale.
-	const double pushF[3] = {4.0, -6.0, 9.0}, pushN[3] = {0.30, -0.50, 0.20};
+	// What the scaling should add on J6 (k 0) or J7 (k 1) for the torque tau
+	// from outside on its partner, at this gain, with `delivered` from the
+	// position controller and the wrist force channel.
+	const auto added = [&](int k, const jt7& tau, double gain, double delivered) {
+		const double want = scale * wristSign[k] * hand_reflect::deadzone(tau[4 + k]);
+		const double most = hand_reflect::allowed(tau[4 + k], 3.0);
+		return gain * std::max(-most, std::min(most, want - delivered));
+	};
+
+	// A sensed torque inside the deadzone (a sensor offset) is not passed on.
+	const double smallF[3] = {0.5, -0.4, 0.3}, smallN[3] = {0.02, -0.03, 0.01};
+	const jt7 tauSmall = wrenchTorques(kin, p.fjp, smallF, smallN);
+	for (int i = 0; i < 3; ++i) {
+		sensor.force[i] = smallF[i];
+		sensor.torque[i] = smallN[i];
+	}
+	cycles(&p.lem, &p.fem, 5000);
+	check(std::fabs(tauSmall[5]) > 0.01, "hand: (a small torque on the follower's J6)");
+	for (int k = 0; k < 2; ++k) {
+		check(std::fabs(leaderTorque.value[5 + k] - added(k, tauSmall, 1.0, pid[5 + k])) < 1e-5 &&
+		      hand_reflect::deadzone(tauSmall[4 + k]) == 0.0, "hand: a sensed torque inside the deadzone asks for no torque");
+	}
+
+	// A push on the gripper: J6 and J7 settle on the measured wrist torque
+	// beyond the deadzone, times the scale.
+	const double pushF[3] = {4.0, -6.0, 9.0}, pushN[3] = {0.30, -0.50, 0.80};
 	const jt7 tauEnv = wrenchTorques(kin, p.fjp, pushF, pushN);
 	for (int i = 0; i < 3; ++i) {
 		sensor.force[i] = pushF[i];
 		sensor.torque[i] = pushN[i];
 	}
 	cycles(&p.lem, &p.fem, 40);  // 0.08 s
-	const double early = leaderTorque.value[6] + pid[6];
+	const double early = leaderTorque.value[6] - added(1, tauSmall, 1.0, pid[6]);
 	cycles(&p.lem, &p.fem, 5000);
 	bool felt = true;
 	for (int k = 0; k < 2; ++k) {
-		const double want = scale * wristSign[k] * tauEnv[4 + k];
-		check(std::fabs(leaderTorque.value[5 + k] + pid[5 + k] - want) < 1e-5, "hand: a push: coupling plus scaling is the measured torque times the scale");
+		const double want = scale * wristSign[k] * hand_reflect::deadzone(tauEnv[4 + k]);
+		check(std::fabs(leaderTorque.value[5 + k] + pid[5 + k] - want) < 1e-5, "hand: a push: coupling plus scaling is the measured torque beyond the deadzone, times the scale");
+		check(std::fabs(want - pid[5 + k]) < hand_reflect::allowed(tauEnv[4 + k], 3.0), "hand: (inside the limit the measured torque allows)");
 		felt = felt && std::fabs(want) > 0.05;
 	}
 	check(felt, "hand: (the push turns both joints)");
-	check(std::fabs(early) < 0.5 * std::fabs(scale * tauEnv[5]), "hand: it comes in slowly (1 Hz)");
+	check(std::fabs(early) < 0.5 * std::fabs(added(1, tauEnv, 1.0, pid[6]) - added(1, tauSmall, 1.0, pid[6])), "hand: it comes in slowly (1 Hz)");
 	check(leaderTorque.value[7] == 0.0, "hand: J8 still left alone");
 
 	// With a wrist force gain as well, the total is the same: the scaling takes that into account.
@@ -1203,7 +1231,7 @@ void testHandReflect(int port) {
 	p.leader.setWristForce(gains);
 	cycles(&p.lem, &p.fem, 5000);
 	for (int k = 0; k < 2; ++k) {
-		const double want = scale * wristSign[k] * tauEnv[4 + k];
+		const double want = scale * wristSign[k] * hand_reflect::deadzone(tauEnv[4 + k]);
 		check(std::fabs(leaderTorque.value[5 + k] + pid[5 + k] - want) < 1e-5, "hand: with a wrist force gain: the same total");
 	}
 	check(std::fabs(leaderTorque.value[7] - gains[2] * wristSign[2] * tauEnv[6]) < 1e-5, "hand: J8 keeps its wrist force channel");
@@ -1214,7 +1242,7 @@ void testHandReflect(int port) {
 	p.leader.setHandReflect(0.5, scale);
 	cycles(&p.lem, &p.fem, 5000);
 	for (int k = 0; k < 2; ++k) {
-		const double want = scale * wristSign[k] * tauEnv[4 + k];
+		const double want = scale * wristSign[k] * hand_reflect::deadzone(tauEnv[4 + k]);
 		check(std::fabs(leaderTorque.value[5 + k] + pid[5 + k] - (0.5 * pid[5 + k] + 0.5 * want)) < 1e-5, "hand: gain 0.5: half way between the coupling and the scaled torque");
 	}
 

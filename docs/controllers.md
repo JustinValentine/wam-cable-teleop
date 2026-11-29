@@ -150,14 +150,18 @@ leader as a wrist torque. Two things make that torque wrong for the hand:
   same way on the leader's J7 and J6, so the same force should turn each of
   them with a third of the torque it puts on its partner.
 * The coupling does not copy the load anyway. It copies what the follower's
-  position controller pushes with, and at rest the wrist's friction holds part
-  of the load. In recordings the controller carried about half of a 2 to 4 N m
-  load and a tenth to a quarter of a 0.3 N m one.
+  position controller pushes with: here about 0.65 of the sensor's torque on
+  J6, more or less a friction band of about 0.3 N m depending on the direction
+  the load was last moved in. The 0.65 is not friction; it looks like a
+  difference between the arm's torque unit and the sensor's, and should be
+  measured with a known weight on any other pair of arms.
 
 With `leader_wam8g --hand-reflect a` (key `h`, 0 to 1) the leader's J6 and J7
 get
 
-    c = a * lowpass_1Hz( k * tau_sensed - tau_delivered ),   at most 3 N m
+    c = a * lowpass_1Hz( k * dz(tau_sensed) - tau_delivered )
+
+held within 0.5 N m + |tau_sensed|, and 3 N m. `dz` is a 0.15 N m deadzone.
 
 `tau_sensed` is the follower's measured wrist torque mapped to the joint,
 `k` is handle lever / grasp lever (`--hand-lever`, `--grasp-lever`), and
@@ -166,6 +170,16 @@ channel apply. At `a = 1` the wrist settles on `k * tau_sensed`: a carried
 weight is felt as its force at the handle, whatever the follower's friction
 does. Above 1 Hz the coupling acts as before, so a contact starts as stiff as
 it did and then settles to the scaled force (`lib/hand_reflect.h`).
+
+Below 1 Hz the leader's wrist no longer feels the position error, so it is
+a force source there. The deadzone keeps a small offset of the sensor from
+pushing a wrist that nobody holds, against which only the leader's own wrist
+friction would act. The bound keeps the position error felt when the
+follower's wrist is stopped by something the sensor does not see (a joint
+stop, the wrist housing): all but 0.5 N m of the coupling's pull remains.
+Both come from a closed-loop simulation of the wrist pair, which also found
+no hunting against the follower's stiction with the wrist force gain at 0.2
+or below. Keep a hand on the handle while the scaling is on.
 
 It needs the follower's `--ft wrist` or `all` and fades out with the sensor.
 J8 is not changed: its partner is the follower's J7, which turns about the
