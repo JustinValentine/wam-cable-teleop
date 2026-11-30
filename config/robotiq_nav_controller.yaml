@@ -12,6 +12,25 @@ restart_button: 1
 axis: 1
 up_closes: true       # false: stick up opens
 restart_hold: 1.0     # s; long enough that it does not happen by accident
+# With the launch file's triggers:=true the stick is not the gripper's (it
+# turns the follower's J7): L2 held closes, L1 held opens, at stick_speed;
+# cross and circle then work with either trigger.
+open_trigger_button: 4   # L1
+# The arrows up and down: the speed of the stick or the triggers, a factor 1.4
+# faster or slower per press (held: more), between speed_min and speed_max
+# mm/s; it starts at stick_speed. The lead goes with the speed. -1: no button.
+speed_up_button: 8       # arrow up
+speed_down_button: 9     # arrow down
+speed_min: 30.0          # the 2F-140's own slowest
+speed_max: 250.0         # and its fastest
+# What the gripper's speed setting means in mm/s, at 0 and at 1 (2F-140: 30 and
+# 250; a 2F-85: 20 and 150). With both set, a speed below the fastest is asked
+# of the gripper itself: the target stays the whole lead ahead while a trigger
+# is held or the stick is deflected, and each request carries that speed.
+# Without them the target creeps at the speed wanted with the gripper at
+# device_speed, and the fingers dart to every count and stop.
+own_speed_min: 30.0
+own_speed_max: 250.0
 
 # The stick moves a target opening; every change of it goes to the gripper as
 # a position request with the same speed and force (lib/robotiq_teleop_core.h).
@@ -23,7 +42,7 @@ force: 0.5            # 0-1, the gripper's force for every request; on a
                       # 2F-140 0 is 10 N and 1 is 125 N
 lead: 15.0             # mm the target runs ahead of the measured opening at
                       # most: how far beyond a contact the request stays, and
-                      # how far the fingers run on after the stick is released.
+                      # how far the fingers follow an object that gives way.
                       # At full speed a smaller lead makes the fingers stutter.
 
 joy_timeout: 0.5      # s without a joystick message: hold

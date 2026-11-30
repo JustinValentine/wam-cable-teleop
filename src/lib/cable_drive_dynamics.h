@@ -13,12 +13,19 @@
  *                      gravity, Coriolis, viscous friction and the offsets of
  *                      the same model, plus the shares --ff-inertia of the
  *                      inertial torque and --ff-friction of the friction
- *                      elements. The defaults keep the old feedforward's terms
- *                      (no Coulomb friction; inertia as before on each arm).
+ *                      elements; with --ff-friction-rest that share is smaller
+ *                      on a joint that is nearly still (cable_model::speedShare),
+ *                      and with --ff-friction-contact smaller while the
+ *                      gripper is in contact (cable_model::contactShare).
+ *                      The defaults keep the old feedforward's terms (no
+ *                      Coulomb friction; inertia as before on each arm).
  *
  * The estimate and the feedforward are separate on purpose: compensating
  * inertia from a filtered acceleration, or all of the friction, feeds the
  * arm's own motion back; the estimate needs every term. */
+
+#include <atomic>
+#include <cmath>
 
 #include <barrett/detail/ca_macro.h>
 #include <barrett/systems/abstract/system.h>
@@ -53,9 +60,19 @@ public:
 		: System(sysName), jpInput(this), jvInput(this), jaInput(this), jaEstimatorInput(this),
 		  modelOutput(this, &modelValue), feedforwardOutput(this, &ffValue),
 		  staticOutput(this, &staticValue), estimatorInertiaOutput(this, &inertiaValue), model(params),
-		  gravity(gravity), wristFirst(wristFirst), ffInertia(ffInertia), ffFriction(ffFriction) {
+		  gravity(gravity), wristFirst(wristFirst), ffInertia(ffInertia), ffFriction(ffFriction), ffFrictionRest(-1.0),
+		  ffFrictionContact(1.0), contactLevel(0.0) {
 		for (int i = 0; i < arm_gravity::MAX_DOF; ++i) {
 			wristRef[i] = 0.0;
+		}
+		period = em != NULL ? em->getPeriod() : 0.002;
+		speedGain = 1.0 - std::exp(-2.0 * M_PI * cable_model::SPEED_FILTER_HZ * period);
+		relaxKeep = std::exp(-period / cable_model::RELAX_TIME);
+		haveAnchor = false;
+		for (int i = 0; i < 4; ++i) {
+			speed[i] = 0.0;
+			frictionShare[i] = ffFriction;
+			anchor[i] = stillTime[i] = 0.0;
 		}
 		full.setZero();
 		ff.setZero();
@@ -64,6 +81,7 @@ public:
 		terms.gravityCoriolis.setZero();
 		terms.inertia.setZero();
 		terms.hysteresis.setZero();
+		terms.hysteresisFeedforward.setZero();
 		terms.viscous.setZero();
 		terms.offset.setZero();
 		terms.wrist.setZero();
@@ -85,10 +103,29 @@ public:
 	}
 	double getFeedforwardInertia() const { return ffInertia; }
 	double getFeedforwardFriction() const { return ffFriction; }
+	// The friction share of a joint that is nearly still
+	// (cable_model::speedShare). Negative: the same as in motion.
+	void setFeedforwardRest(double share) {
+		BARRETT_SCOPED_LOCK(this->getEmMutex());
+		ffFrictionRest = share;
+	}
+	double getFeedforwardRest() const { return ffFrictionRest; }
+	// The friction share while the gripper is in contact, as a part (0 to 1)
+	// of the share above (cable_model::contactShare). 1: the same as in free
+	// motion. It follows the contact level written to contactLevelInput().
+	void setFeedforwardContact(double keep) {
+		BARRETT_SCOPED_LOCK(this->getEmMutex());
+		ffFrictionContact = (keep >= 0.0 && keep < 1.0) ? keep : 1.0;
+	}
+	double getFeedforwardContact() const { return ffFrictionContact; }
+	// Where the teleop's loop puts the contact level each cycle (Follower /
+	// LeaderWam8g::setContactOutput()); the same thread reads it here, one
+	// cycle later. Never written: 0, free motion.
+	std::atomic<double>* contactLevelInput() { return &contactLevel; }
 
 	// The last cycle's terms (J1-J4, Nm), for logging.
 	struct Terms {
-		cable_model::Vec4 gravityCoriolis, inertia, hysteresis, viscous, offset, wrist;
+		cable_model::Vec4 gravityCoriolis, inertia, hysteresis, hysteresisFeedforward, viscous, offset, wrist;
 	};
 	Terms getTerms() const {
 		BARRETT_SCOPED_LOCK(this->getEmMutex());
@@ -117,8 +154,29 @@ protected:
 			dg = gravity->wristCorrection(jp, wristFirst, wristRef);
 		}
 		const cable_model::Vec4 m = model.full() + dg;
-		const cable_model::Vec4 f = model.gravityCoriolis() + ffInertia * model.inertia() +
-		                            ffFriction * model.hysteresis() + model.viscousFriction() + model.offset() + dg;
+		cable_model::Vec4 friction;
+		const double level = contactFade.step(contactLevel.load(std::memory_order_relaxed), period);
+		// A joint that stands still: its feedforward's friction elements relax (cable_model::Model::relaxFeedforward).
+		bool still[4];
+		for (int i = 0; i < 4; ++i) {
+			if (!haveAnchor || std::fabs(q[i] - anchor[i]) > cable_model::STILL_BAND) {
+				anchor[i] = q[i];
+				stillTime[i] = 0.0;
+			} else {
+				stillTime[i] += period;
+			}
+			still[i] = stillTime[i] >= cable_model::STILL_TIME;
+		}
+		haveAnchor = true;
+		model.relaxFeedforward(still, relaxKeep);
+		for (int i = 0; i < 4; ++i) {
+			speed[i] += speedGain * (std::fabs(dq[i]) - speed[i]);
+			frictionShare[i] = cable_model::contactShare(cable_model::speedShare(speed[i], ffFrictionRest, ffFriction), level,
+			                                            ffFrictionContact);
+			friction[i] = frictionShare[i] * model.hysteresisFeedforward()[i];
+		}
+		const cable_model::Vec4 f = model.gravityCoriolis() + ffInertia * model.inertia() + friction +
+		                            model.viscousFriction() + model.offset() + dg;
 		const cable_model::Vec4 n = model.withoutInertia() + dg;
 		cable_model::Vec4 mEst = cable_model::Vec4::Zero();
 		if (jaEstimatorInput.valueDefined()) {
@@ -140,6 +198,7 @@ protected:
 		terms.gravityCoriolis = model.gravityCoriolis();
 		terms.inertia = model.inertia();
 		terms.hysteresis = model.hysteresis();
+		terms.hysteresisFeedforward = model.hysteresisFeedforward();
 		terms.viscous = model.viscousFriction();
 		terms.offset = model.offset();
 		terms.wrist = dg;
@@ -155,6 +214,17 @@ private:
 	const int wristFirst;
 	double wristRef[arm_gravity::MAX_DOF];
 	double ffInertia, ffFriction;
+	double ffFrictionRest;    // setFeedforwardRest()
+	double ffFrictionContact; // setFeedforwardContact()
+	std::atomic<double> contactLevel;     // contactLevelInput()
+	cable_model::ContactFade contactFade; // ... as applied
+	double period;
+	double speed[4];          // rad/s, each joint's, low-passed
+	double speedGain;
+	double frictionShare[4];  // as applied in the last cycle
+	double anchor[4], stillTime[4];  // each joint's angle when it last moved STILL_BAND, and s since
+	bool haveAnchor;
+	double relaxKeep;         // what the feedforward's elements keep each cycle on a still joint
 	jt_type full, ff, staticTorque, estimatorInertia;
 	Terms terms;
 

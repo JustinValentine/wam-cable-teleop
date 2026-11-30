@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Reads the teleop's own recordings (leader_wam8g / follower --record; lib/teleop_recorder.h).
 
-  teleop_log.py FILE [FILE ...]        timing, link and recording summary of each file
+  teleop_log.py FILE [FILE ...]        timing, link and recording summary of each file; given a
+                                       leader's and a follower's of one session, the link delay too
   teleop_log.py FILE --npz OUT.npz     one array per signal (q, dq, tau_cmd, ext, ...), plus t
   teleop_log.py FILE --csv OUT.csv     every column as text
 
@@ -59,6 +60,40 @@ def load(path):
 def percentiles(x, scale=1.0):
     p = np.percentile(x, [50, 99, 99.9, 100]) * scale
     return 'median %.3f, 99%% %.3f, 99.9%% %.3f, worst %.3f' % tuple(p)
+
+
+def link_delay(leader, follower):
+    """The two packet ages while both arms are linked, and their sum: a whole number of control
+    periods, decided by the phase between the two loops (lib/link_phase.h; follower --align-loop
+    sets it). Also the ages before the follower's first link, which read differently."""
+    linked = follower['state'] == 1
+    if not linked.any() or not (leader['state'] == 1).any():
+        print('link delay: the arms were not linked in these recordings')
+        return
+    first = np.flatnonzero(linked)[0]
+    # Both programs stamp their rows with one clock: the time both were linked.
+    l_linked = leader['t'][leader['state'] == 1]
+    t0, t1 = max(follower['t'][first], l_linked[0]), min(follower['t'][linked][-1], l_linked[-1])
+    f_age = follower['rx_age'][linked & (follower['link_alive'] > 0) & (follower['t'] >= t0) & (follower['t'] <= t1)]
+    l_age = leader['rx_age'][(leader['state'] == 1) & (leader['link_alive'] > 0) & (leader['t'] >= t0) & (leader['t'] <= t1)]
+    if not len(l_age) or not np.isfinite(f_age).any() or not np.isfinite(l_age).any():
+        print('link delay: no timed packets while both arms were linked')
+        return
+    period = np.median(follower['dt'][1:])
+    f, l = np.nanmedian(f_age), np.nanmedian(l_age)
+    print('link delay while both arms are linked: %.2f ms both ways, %.0f control period(s)' % (
+        (f + l) * 1e3, round((f + l) / period)))
+    print('  the leader\'s sample %.3f ms old at the follower, the follower\'s %.3f ms old at the leader' % (
+        f * 1e3, l * 1e3))
+    odd_f = ((np.abs(f_age - f) > 0.5 * period) & (np.abs(f_age - f) < 1.5 * period)).sum()
+    odd_l = ((np.abs(l_age - l) > 0.5 * period) & (np.abs(l_age - l) < 1.5 * period)).sum()
+    print('  cycles whose packet was a period older or newer than usual: follower %d of %d, leader %d of %d' % (
+        odd_f, len(f_age), odd_l, len(l_age)))
+    before = (np.arange(len(linked)) < first) & (follower['link_alive'] > 0)
+    l_before = (leader['t'] < follower['t'][first]) & (leader['link_alive'] > 0)
+    if before.sum() > 100 and l_before.sum() > 100:
+        print('  before the follower\'s first link: %.3f ms at the follower, %.3f ms at the leader' % (
+            np.nanmedian(follower['rx_age'][before]) * 1e3, np.nanmedian(leader['rx_age'][l_before]) * 1e3))
 
 
 def summary(path):
@@ -125,6 +160,10 @@ def force_torque(log, linked):
               'loop at most %.0f us' % (100.0 * new.mean(), max(gaps), 1e6 * np.nanmax(log['ft_poll'])))
         print('    zeros taken: %d; in use %.1f s of %.1f s' % (int(np.nanmax(log['ft_zeros'])), (use > 0.99).sum() * 0.002,
                                                               len(use) * 0.002))
+        if 'ft_acc_new' in log and (log['ft_acc_new'] > 0).any():  # follower --ft-accel, or its key a
+            acc = log['ft_acc_new'] > 0
+            print('    its accelerometer: %d readings (%.1f s), recorded only; scripts/ft_accel_check.py looks at them'
+                  % (acc.sum(), acc.sum() * 0.002))
         flags = log['tx_flags'].astype(int)
         print('    sent to the leader as measured: J1-J4 %.1f s, wrist %.1f s' % ((flags & 2 > 0).sum() * 0.002,
                                                                              (flags & 4 > 0).sum() * 0.002))
@@ -168,6 +207,12 @@ def main():
     if not a.npz and not a.csv:
         for f in a.files:
             summary(f)
+        # A leader's and a follower's recording: wam log gives the latest session's two.
+        logs = [load(f) for f in a.files] if len(a.files) == 2 else []
+        leaders = [g for g in logs if g['note'].startswith('leader')]
+        followers = [g for g in logs if g['note'].startswith('follower')]
+        if len(leaders) == 1 and len(followers) == 1:
+            link_delay(leaders[0], followers[0])
     return 0
 
 

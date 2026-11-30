@@ -64,6 +64,28 @@ inline bool parseForceFilter(const std::string& s, double* hz) {
 	*hz = v;
 	return true;
 }
+/* --force-fast (the leader's J1-J4): a shelf on one joint's force channel. All of it below FORCE_FAST_FROM; the share
+ * s of it above FORCE_FAST_FROM / s: (1 + s/w2) / (1 + s/w1), w1 = 2 pi FORCE_FAST_FROM, w2 = w1 / s, through the
+ * bilinear transform. s = 1: the torque as it is, exactly. A steady force is never touched (gain 1 at 0 Hz).
+ * Why: the arm's channel reaches the leader's J4 about 100 degrees late in a held object's 11-17 Hz band, where it fed
+ * the elbow's rumble at 12-13 Hz with a pipe held. Less of it there, and a little more lateness, both take the
+ * feed away; a plain low-pass, by its lateness at 6-7 Hz, started swings there in the model, the shelf did not. */
+const double FORCE_FAST_FROM = 2.0;  // Hz
+struct ForceShelf {
+	double x1, y1;  // the input and the output last cycle
+	ForceShelf() : x1(0.0), y1(0.0) {}
+	double step(double x, double share, double period) {
+		if (!(share < 1.0) || !(share > 0.0)) {
+			x1 = y1 = x;  // off: as it is, and ready to start from here
+			return x;
+		}
+		const double k = 2.0 / period, w1 = 2.0 * M_PI * FORCE_FAST_FROM, w2 = w1 / share;
+		const double y = ((1.0 + k / w2) * x + (1.0 - k / w2) * x1 - (1.0 - k / w1) * y1) / (1.0 + k / w1);
+		x1 = x;
+		y1 = y;
+		return y;
+	}
+};
 template <typename JT>
 JT lowPass(const JT& x, double cutoffHz, double period, JT* state) {
 	if (cutoffHz <= 0.0) {

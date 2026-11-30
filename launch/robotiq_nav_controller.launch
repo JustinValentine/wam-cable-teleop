@@ -9,6 +9,7 @@
 	     rosservice call /robotiq_teleop/restart): its fingers then run through
 	     their travel, and whatever they hold falls.
 	     /dev/nav_controller is the udev link of 99-nav_controller.rules.
+	     The arrows up and down make it faster and slower.
 	     Speeds, force and button numbers: config/robotiq_nav_controller.yaml.
 	     Not together with hand_nav_controller.launch: both read the same
 	     controller under the same node name. -->
@@ -25,6 +26,10 @@
 	<!-- restart without asking whenever the gripper reports a fault that
 	     needs a reset: it drops what it holds, by itself -->
 	<arg name="auto_restart" default="false"/>
+	<!-- true: L2 held closes and L1 held opens, and the stick is left alone:
+	     for when it turns the follower's J7 (the follower's j7-stick option). Cross and
+	     circle then work with either trigger. -->
+	<arg name="triggers" default="false"/>
 	<!-- speeds, force, lead and button numbers; the end-to-end test brings its own
 	     (test/robotiq_e2e.yaml), so that tuning the gripper here does not change the test -->
 	<arg name="config" default="$(find wam_teleop)/config/robotiq_nav_controller.yaml"/>
@@ -49,5 +54,6 @@
 		<param name="port" value="$(arg port)"/>
 		<param name="auto_activate" value="$(arg auto_activate)"/>
 		<param name="auto_restart" value="$(arg auto_restart)"/>
+		<param name="triggers" value="$(arg triggers)"/>
 	</node>
 </launch>

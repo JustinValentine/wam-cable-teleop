@@ -39,6 +39,7 @@ settings are in `wam_settings.sh` next to it.
 | `wam ft-zero` | take the force/torque sensor's zero again. Nothing may touch the gripper for a second |
 | `wam log [file ...]` | timing and link summary of the latest recording |
 | `wam gripper restart\|status` | restart the Robotiq gripper, or print its state |
+| `wam settings [leader\|follower]` | the settings the arm programs printed at their latest start |
 | `wam joytest` | show the navigation controller's buttons as they are pressed |
 | `wam cal ...`, `wam ft-cal` | calibration, see [calibration.md](calibration.md) |
 
@@ -52,11 +53,22 @@ Type the key, then Enter.
 | `c` | force channels off / on, both arms | the same |
 | `p` | position-position only on / off, both arms | the same |
 | `m` | friction and inertia shares of the cable model's feedforward, e.g. `0.5 0` | the same for its own model, e.g. `0.5 0.25` |
-| `w` | wrist force gain and deadband in degrees, e.g. `0.5 0` | |
-| `h` | wrist load scaling gain, 0 to 1 | |
-| `z` | | zero the force/torque sensor |
-| `f` | J6 friction feedforward, N m | |
 | `t` | tune a position gain | tune a position gain |
+| `k` | kp and kd in contact: factor, wrist factor, kd factor | the same |
+| `g` | force gain on J1-J4 | mark a contact again when it grows |
+| `w` | wrist force gain, deadband in degrees, torque limit, damper | wrist friction model's share |
+| `h` | wrist load scaling gain, 0 to 1 | let a hit through (share; 0: off) |
+| `H` | | the hit's twist on the leader's wrist, the gripper's own stop |
+| `o`, `O` | contact transient: size and shape, least size | send contact onsets; fast trigger threshold |
+| `v`, `V` | contact vibration gain; its axial share on J6-J8, J6 friction | send the vibration, or stop |
+| `G`, `D` | feed guard thresholds; J7's damping in contact | |
+| `F` | share of J4's force channel above 2 Hz | |
+| `s` | force carrying the operator's arm, N (0: off) | |
+| `f` | J6 friction feedforward, N m | local force term (share) |
+| `i`, `a`, `A` | | gripper inertia out of the sensor's torques; record the accelerometer; inertia from the accelerometer |
+| `L` | | gripper's turning in the contact level |
+| `j` | | the leader's J8 on top of the stick |
+| `z` | | zero the force/torque sensor |
 | `x` | exit, then Shift-Idle | exit, then Shift-Idle |
 
 Values set by key last until the program exits.

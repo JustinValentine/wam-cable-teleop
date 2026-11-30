@@ -21,6 +21,13 @@
  *                           they hold falls. Also what activates it the
  *                           first time after it was powered on.
  *
+ * With the parameter `triggers` (the launch file's triggers:=true), for when
+ * the stick turns the follower's J7 (follower --j7-stick):
+ *   L2 held                 close, at stick_speed
+ *   L1 held                 open, at stick_speed
+ *   L1 or L2 + cross        open fully
+ *   L1 or L2 + circle, 1 s  restart
+ *
  * Topics and services (in the node's name, /robotiq_teleop in the launch file):
  *   joy            in, sensor_msgs/Joy (remapped to /nav_controller_teleop/joy)
  *   ~joint_states  out, sensor_msgs/JointState: the opening in m, the motor
@@ -187,10 +194,22 @@ private:
 class RobotiqTeleop {
 public:
 	RobotiqTeleop() : pnh("~"), core(readParams()), start(Clock::now()) {
-		say(strf("Robotiq 2F on %s (%d baud, slave %d). L2 + stick up/down: %s, at up to %g mm/s. L2 + X: open fully. "
-				"L2 + circle held %g s: restart. Each request: speed %.2f, force %.2f.", port.c_str(), baud, slave,
-				upCloses ? "close/open" : "open/close", core.getParams().stickSpeed, core.getParams().restartHold,
-				core.getParams().deviceSpeed, core.getParams().force));
+		if (triggers) {
+			say(strf("Robotiq 2F on %s (%d baud, slave %d). L2 held: close, L1 held: open, at %g mm/s. With either, "
+					"X: open fully; circle held %g s: restart. Each request: speed %.2f, force %.2f.", port.c_str(), baud,
+					slave, core.getParams().stickSpeed, core.getParams().restartHold, core.getParams().deviceSpeed,
+					core.getParams().force));
+		} else {
+			say(strf("Robotiq 2F on %s (%d baud, slave %d). L2 + stick up/down: %s, at up to %g mm/s. L2 + X: open fully. "
+					"L2 + circle held %g s: restart. Each request: speed %.2f, force %.2f.", port.c_str(), baud, slave,
+					upCloses ? "close/open" : "open/close", core.getParams().stickSpeed, core.getParams().restartHold,
+					core.getParams().deviceSpeed, core.getParams().force));
+		}
+		if (core.ownSpeedPaces()) {
+			say(strf("A stick or trigger motion slower than that runs at the gripper's own speed for it (device speed 0 "
+					"is %g mm/s, 1 is %g): each of its requests carries that speed, at most %.2f.",
+					core.getParams().ownSpeedMin, core.getParams().ownSpeedMax, core.getParams().deviceSpeed));
+		}
 		// 2F-140: 30 mm/s at speed 0 to 250 mm/s at speed 1 (its manual, 5.2).
 		const double own = 30.0 + 220.0 * core.getParams().deviceSpeed;
 		if (core.getParams().stickSpeed > own) {
@@ -238,9 +257,24 @@ private:
 		pnh.param("restart_button", restartButton, 1);
 		pnh.param("axis", axis, 1);
 		pnh.param("up_closes", upCloses, true);
+		pnh.param("triggers", triggers, false);
+		pnh.param("open_trigger_button", openTriggerButton, 4);
+		p.triggers = triggers;
+		// The arrows up and down: the speed, a step per press (-1: no such button).
+		pnh.param("speed_up_button", speedUpButton, -1);
+		pnh.param("speed_down_button", speedDownButton, -1);
+		pnh.param("speed_min", p.speedMin, p.speedMin);
+		pnh.param("speed_max", p.speedMax, p.speedMax);
+		if (speedUpButton < 0 && speedDownButton < 0) {
+			p.speedMin = p.speedMax = 0.0;
+		}
 		pnh.param<std::string>("joint_name", jointName, "finger_joint");
 		pnh.param("stick_speed", p.stickSpeed, p.stickSpeed);
 		pnh.param("device_speed", p.deviceSpeed, p.deviceSpeed);
+		// The gripper's speed in mm/s at device speed 0 and 1. With both, a speed
+		// below its fastest is asked of the gripper itself (lib/robotiq_teleop_core.h).
+		pnh.param("own_speed_min", p.ownSpeedMin, p.ownSpeedMin);
+		pnh.param("own_speed_max", p.ownSpeedMax, p.ownSpeedMax);
 		pnh.param("force", p.force, p.force);
 		pnh.param("lead", p.lead, p.lead);
 		pnh.param("deadband", p.deadband, p.deadband);
@@ -263,14 +297,18 @@ private:
 		j.deadman = pressed(*m, deadmanButton);
 		j.open = pressed(*m, openButton);
 		j.restart = pressed(*m, restartButton);
-		if (axis >= 0 && axis < static_cast<int>(m->axes.size())) {
+		j.faster = pressed(*m, speedUpButton);
+		j.slower = pressed(*m, speedDownButton);
+		if (triggers) {  // L2 closes, L1 opens; the stick is not the gripper's
+			robotiq_teleop::triggerJoy(j.deadman, pressed(*m, openTriggerButton), &j);
+		} else if (axis >= 0 && axis < static_cast<int>(m->axes.size())) {
 			j.axis = (upCloses ? 1.0 : -1.0) * m->axes[axis];
 		}
 		std::lock_guard<std::mutex> lock(mutex);
 		if (!joyChecked) {
 			joyChecked = true;
-			const int most = std::max(deadmanButton, std::max(openButton, restartButton));
-			if (most >= static_cast<int>(m->buttons.size()) || axis >= static_cast<int>(m->axes.size())) {
+			const int most = std::max(std::max(deadmanButton, triggers ? openTriggerButton : -1), std::max(openButton, restartButton));
+			if (most >= static_cast<int>(m->buttons.size()) || (!triggers && axis >= static_cast<int>(m->axes.size()))) {
 				joyNote = strf("the joystick messages have %zu buttons and %zu axes, fewer than the buttons (%d, %d, %d) and the "
 						"axis (%d) set for the gripper: is this the navigation controller?", m->buttons.size(), m->axes.size(),
 						deadmanButton, openButton, restartButton, axis);
@@ -458,9 +496,9 @@ private:
 
 	ros::NodeHandle nh, pnh;
 	std::string port, jointName;
-	int baud, slave, deadmanButton, openButton, restartButton, axis;
+	int baud, slave, deadmanButton, openButton, restartButton, axis, openTriggerButton, speedUpButton, speedDownButton;
 	double rate;
-	bool upCloses;
+	bool upCloses, triggers;
 
 	std::mutex mutex;  // the core, the joystick message, lastStep
 	std::condition_variable changed;

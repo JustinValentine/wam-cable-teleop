@@ -200,6 +200,17 @@ public:
 	std::atomic<int> ftCopies{1};  // replies per request
 	std::atomic<int> ftForceCounts[3] = {{0}, {0}, {0}};   // N * 256
 	std::atomic<int> ftTorqueCounts[3] = {{0}, {0}, {0}};  // Nm * 4096
+	// Its accelerometer: a get of its A property is answered with one frame,
+	// three int16.
+	std::atomic<long> ftAccelRequests{0};
+	std::atomic<bool> ftAccelAnswers{true};
+	std::atomic<int> ftAccelCopies{1};  // replies per request
+	std::atomic<int> ftAccelCounts[3] = {{0}, {0}, {0}};  // m/s^2 * 1024
+	// A sensor that cannot do both: asked for its accelerometer, it leaves the
+	// force/torque requests of the next 5 ms unanswered.
+	std::atomic<bool> ftAccelStarvesFt{false};
+	// Or one that gets slow: its force/torque answer then comes a cycle late.
+	std::atomic<bool> ftAccelDelaysFt{false};
 
 	std::atomic<long> handFrames{0};   // host frames to the hand
 	std::atomic<long> armFrames{0};    // host frames to the WAM
@@ -303,6 +314,34 @@ private:
 
 	void handleFt(const can_frame& f) {
 		static const int FT = Puck::getPropertyId(Puck::FT, Puck::PT_ForceTorque, 0);
+		static const int A = Puck::getPropertyId(Puck::A, Puck::PT_ForceTorque, 0);
+		if ((f.data[0] & 0x80) == 0 && (f.data[0] & 0x7f) == A) {
+			++ftAccelRequests;
+			lastAccelRequest = Clock::now();
+			accelAsked = true;
+			if (ftHeld > 0 && --ftHeld == 0) {  // ftAccelDelaysFt: the answer it owed
+				answerFt();
+			}
+			if (!ftAccelAnswers) {
+				return;
+			}
+			for (int c = 0; c < ftAccelCopies; ++c) {
+				can_frame r{};
+				r.can_id = canId(true, 8, 12);  // FGRP_FT_ACCEL
+				r.can_dlc = 6;
+				for (int i = 0; i < 3; ++i) {
+					const int v = ftAccelCounts[i].load();
+					r.data[2 * i] = static_cast<uint8_t>(v & 0xff);
+					r.data[2 * i + 1] = static_cast<uint8_t>((v >> 8) & 0xff);
+				}
+				for (size_t k = 0; k < hosts.size(); ++k) {
+					if (hosts[k]->filter(r.can_id)) {
+						deliver(k, r);
+					}
+				}
+			}
+			return;
+		}
 		if ((f.data[0] & 0x80) != 0 || (f.data[0] & 0x7f) != FT) {
 			return;  // a set (the tare), or another property
 		}
@@ -310,6 +349,19 @@ private:
 		if (!ftAnswers) {
 			return;
 		}
+		const bool accelJustAsked = accelAsked
+				&& std::chrono::duration<double, std::milli>(Clock::now() - lastAccelRequest).count() < 5.0;
+		if (ftAccelStarvesFt && accelJustAsked) {
+			return;
+		}
+		if (ftAccelDelaysFt && accelJustAsked) {
+			ftHeld = 2;  // answered at the accelerometer request after this cycle's: a cycle late
+			return;
+		}
+		answerFt();
+	}
+
+	void answerFt() {
 		for (int c = 0; c < ftCopies; ++c) {
 			for (int which = 0; which < 2; ++which) {
 				can_frame r{};
@@ -512,6 +564,9 @@ private:
 	}
 
 	Pucks pucks;
+	Clock::time_point lastAccelRequest;
+	bool accelAsked = false;
+	int ftHeld = 0;
 	std::vector<std::unique_ptr<Host>> hosts;
 	std::mutex mutex;
 	std::thread thread;

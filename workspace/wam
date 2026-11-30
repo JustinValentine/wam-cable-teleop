@@ -10,6 +10,9 @@
 #   wam status   what is running
 #   wam attach   back into the session (Ctrl-b d leaves it running)
 #   wam joytest  shows the navigation controller's buttons as you press them
+#   wam settings [leader|follower]  what the arm programs printed about their
+#                settings at the latest start (both unless one is named); the
+#                panes show only where that is and any warning in it
 #   wam 4c on|off  4C on both arms mid-teleop ('c' in either arm's pane too)
 #   wam pp on|off  plain P-P on both arms mid-teleop ('p' in either pane too)
 #   wam log [file ...]  timing and link summary of the latest (or the given)
@@ -108,6 +111,9 @@ arm_options() {
 	case "$RECORD" in
 	native|no) out+=" --no-ros-state" ;;
 	esac
+	# The settings printed at the start go to a file beside the recording (wam settings shows them):
+	# in a half-screen pane they were 70 to 90 wrapped lines before the first prompt.
+	[ "${QUIET_START:-yes}" = yes ] && out+=" --quiet-start"
 	[ "$arm" = leader ] && cpu=$LEADER_CPU || cpu=$FOLLOWER_CPU
 	if [ -n "$cpu" ]; then
 		if [ -d "/sys/devices/system/cpu/cpu$cpu" ]; then
@@ -906,8 +912,29 @@ follower_cal() {
 	esac
 }
 
+# The start-up settings each arm program wrote (--quiet-start), newest start.
+show_settings() {
+	local arms="leader follower" f
+	case "${1:-}" in
+	leader|follower) arms=$1 ;;
+	"") ;;
+	*) echo "wam settings takes leader, follower or nothing (both)."; return 1 ;;
+	esac
+	for arm in $arms; do
+		f=$(ls -t "$REPO"/teleop_logs/*_"${arm}"_start.txt /tmp/"${arm}"_start.txt 2>/dev/null | head -n 1)
+		if [ -z "$f" ]; then
+			echo "No start-up settings of the $arm yet (QUIET_START=no in wam_settings.sh prints them in its pane)."
+			continue
+		fi
+		echo "===== $arm: $f"
+		cat "$f"
+		echo
+	done
+}
+
 case "${1:-}" in
 cal) shift; follower_cal "$@" ;;
+settings) shift; show_settings "$@" ;;
 teleop) start_teleop ;;
 log) shift; show_log "$@" ;;
 ft-cal) shift; ft_cal "$@" ;;

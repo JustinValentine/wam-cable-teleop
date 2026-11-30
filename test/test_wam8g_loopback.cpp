@@ -1068,6 +1068,37 @@ void testFtPair(int port) {
 	check(wristFelt, "ft pair: (the push turns every wrist joint, under the limit)");
 	for (int i = 4; i < 7; ++i) check(followerTorque.value[i] == 0.0, "ft pair: the follower's own wrist gets nothing");
 
+	// The follower's local force term: its own motors push back against the
+	// sensed torque on J1-J4 by the share, taken from the sensor's slow path.
+	{
+		systems::connect(p.fJv.output, ft.jvInput);
+		systems::connect(ft.slowOutput, p.follower.ftSlowIn);
+		const jt7 before = followerTorque.value;
+		cycles(&p.lem, &p.fem, 50);
+		bool idle = true;
+		for (int i = 0; i < 7; ++i) idle = idle && followerTorque.value[i] == before[i];
+		check(idle && p.follower.getForceLocal() == 0.0, "ft pair: local force term: off unless asked for, and connecting it changes nothing");
+		ft.setSlowCopy(true);
+		p.follower.setForceLocal(0.2);
+		cycles(&p.lem, &p.fem, 100);
+		bool gradual = true;
+		for (int i = 0; i < 4; ++i) gradual = gradual && std::fabs(followerTorque.value[i] - before[i]) < 0.35 * 0.2 * std::fabs(tauEnv[i]) + 1e-9;
+		check(gradual, "ft pair: local force term: it comes in gradually (under 35 % of a share of 0.2 after 0.2 s)");
+		cycles(&p.lem, &p.fem, 1400);
+		bool pushed = true, wristLeft = true;
+		for (int i = 0; i < 4; ++i) pushed = pushed && std::fabs(followerTorque.value[i] - (before[i] - 0.2 * tauEnv[i])) < 1e-4;
+		for (int i = 4; i < 7; ++i) wristLeft = wristLeft && followerTorque.value[i] == before[i];
+		check(pushed, "ft pair: local force term 0.2: J1-J4 push back against the sensed torque with a fifth of it");
+		check(wristLeft, "ft pair: local force term: the wrist gets none of it");
+		p.follower.setForceLocal(1.0);
+		check(p.follower.getForceLocal() == Follower<7>::forceLocalMost(), "ft pair: local force term: a share beyond the most is held to it");
+		p.follower.setForceLocal(0.0);
+		cycles(&p.lem, &p.fem, 800);
+		bool back = true;
+		for (int i = 0; i < 4; ++i) back = back && std::fabs(followerTorque.value[i] - before[i]) < 1e-9;
+		check(back, "ft pair: local force term off again: as before");
+	}
+
 	// A small wrist torque stays out (the gripper's inertia as the wrist turns).
 	p.leader.setWristForceFilter(15.0, 0.5);
 	cycles(&p.lem, &p.fem, 100);
@@ -1264,6 +1295,1231 @@ void testHandReflect(int port) {
 
 /* follower --wrist-friction: a torque on its J5-J7 in the direction the
  * leader's wrist turns, while linked. */
+/* A contact onset on the follower becomes a pulse on the leader's wrist
+ * (lib/contact_pulse.h), through the packet's spare word; and nothing of it
+ * with either side's option off, unlinked, or with the force channels off. */
+void testContactPulse(int port) {
+	printf("contact onset to pulse: pair on ports %d/%d\n", port, port + 1);
+	QuietPair p(port, 0.0);
+	Probe<jt8> leaderTorque(&p.lem);
+	systems::connect(p.leader.wamJPOutput, leaderTorque.input);
+	// The follower's sensor report, written here by hand.
+	ft_core::Report rep;
+	rep.use = 1.0;
+	systems::Constant<jt7> noTorque(jt7(0.0));
+	systems::connect(noTorque.output, p.follower.ftTorqueIn);
+	p.follower.setFt(&rep, false, false);
+	const char* lPath = "/tmp/wam8g_loopback_pulse_leader.tlog";
+	TeleopRecorder lRec(lPath, LeaderWam8g::recordColumns(), "loopback test: contact pulse");
+	p.leader.setRecorder(&lRec);
+
+	cycles(&p.lem, &p.fem, 50);
+	p.leader.tryLink();
+	p.follower.tryLink();
+	cycles(&p.lem, &p.fem, 1100);  // the force channels' fade-in
+	check(p.leader.isLinked() && p.follower.isLinked(), "pulse: linked");
+	jt8 rest = leaderTorque.value;
+
+	// what one onset does to the leader's wrist torques over the next 60 cycles
+	struct Seen {
+		double peak[3];
+		int cycles;
+		bool others;
+	};
+	auto onset = [&](double speed, double w5, double w6, double w7, double level) {
+		rep.onsets += 1.0;
+		rep.onsetSpeed = speed;
+		rep.onsetWrist[0] = w5;
+		rep.onsetWrist[1] = w6;
+		rep.onsetWrist[2] = w7;
+		rep.contact = level;
+		Seen s = {{0.0, 0.0, 0.0}, 0, false};
+		for (int n = 0; n < 60; ++n) {
+			cycles(&p.lem, &p.fem, 1);
+			bool any = false;
+			for (int k = 0; k < 3; ++k) {
+				const double d = leaderTorque.value[5 + k] - rest[5 + k];
+				if (std::fabs(d) > std::fabs(s.peak[k])) s.peak[k] = d;
+				any = any || d != 0.0;
+			}
+			for (int i = 0; i < 5; ++i) s.others = s.others || leaderTorque.value[i] != rest[i];
+			s.cycles += any ? 1 : 0;
+		}
+		cycles(&p.lem, &p.fem, 100);
+		return s;
+	};
+
+	Seen s = onset(0.2, 0.0, 1.0, 0.0, 0.3);
+	check(s.cycles == 0, "pulse: both options off (the default): an onset changes nothing");
+	check(near(p.leader.getContactGain(), 1.0), "pulse: (gains in contact off)");
+	p.leader.setContactPulse(1.2, 0.4);
+	s = onset(0.2, 0.0, 1.0, 0.0, 0.3);
+	check(s.cycles == 0, "pulse: the leader's on, the follower not sending: nothing");
+	p.follower.setContactOnset(true);
+	cycles(&p.lem, &p.fem, 20);  // the first count only sets the leader's
+	s = onset(0.2, 0.0, 1.0, 0.0, 0.3);
+	check(s.cycles == 19 && std::fabs(s.peak[1] + 0.24) < 1e-9 && s.peak[0] == 0.0 && s.peak[2] == 0.0,
+	      "pulse: both on: 0.2 m/s on the follower's J6 is 0.24 Nm on the leader's J7, reversed, for 40 ms");
+	check(!s.others, "pulse: J1-J5 untouched");
+	check(p.leader.getContactPulses() == 1, "pulse: counted");
+	s = onset(0.5, 1.0, 0.0, 0.0, 1.0);
+	check(std::fabs(s.peak[0] - 0.4) < 1e-9 && s.peak[1] == 0.0, "pulse: a fast one on J5: the leader's J6, held to 0.4 Nm; a full contact level beside it does not disturb it");
+	s = onset(0.25, 0.0, 0.0, 0.0, 0.0);
+	check(std::fabs(s.peak[1] - 0.30) < 1e-9, "pulse: no share on the wrist: played on J7");
+
+	// 4C off: the pulse goes with the force channels
+	p.leader.setMode(teleop_law::NO_4C);
+	cycles(&p.lem, &p.fem, 700);
+	rest = leaderTorque.value;
+	s = onset(0.2, 0.0, 1.0, 0.0, 0.3);
+	check(s.cycles == 0, "pulse: 4C off: none");
+	p.leader.setMode(teleop_law::FULL);
+	cycles(&p.lem, &p.fem, 700);
+	rest = leaderTorque.value;
+	s = onset(0.2, 0.0, 1.0, 0.0, 0.3);
+	check(s.cycles == 19, "pulse: 4C on again: back");
+
+	// unlinked: nothing, and the onsets missed meanwhile are not played later
+	p.follower.unlink();
+	cycles(&p.lem, &p.fem, 50);
+	rest = leaderTorque.value;
+	s = onset(0.2, 0.0, 1.0, 0.0, 0.3);
+	check(s.cycles == 0, "pulse: the follower unlinked: none");
+	p.follower.tryLink();
+	cycles(&p.lem, &p.fem, 1100);
+	rest = leaderTorque.value;
+	check(p.leader.getContactPulses() == 4, "pulse: linked again: the missed onset is not played");
+	s = onset(0.2, 0.0, 1.0, 0.0, 0.3);
+	check(s.cycles == 19, "pulse: the next one is");
+	// its shape (setContactPulseShape): a tick, then the first shape again
+	p.leader.setContactPulseShape(120.0, 0.005, 90.0);
+	check(near(p.leader.getContactPulseHz(), 120.0) && near(p.leader.getContactPulseDecay(), 0.005) && near(p.leader.getContactPulseLead(), 90.0) &&
+	      near(p.leader.getContactPulseMost(), 0.4) && p.leader.getContactPulseLimit() > 0.5 && p.leader.getContactPulseLimit() <= 0.8 + 1e-12,
+	      "pulse: another shape (120 Hz, 5 ms, lead 90): taken; the most stays where it was set; a joint may get up to 0.8 Nm with it");
+	const unsigned long before = p.leader.getContactPulses();
+	s = onset(0.2, 0.0, 1.0, 0.0, 0.3);
+	check(p.leader.getContactPulses() == before + 1 && std::fabs(s.peak[1] + 0.24) < 1e-9 && s.peak[0] == 0.0 && s.peak[2] == 0.0 && s.cycles >= 8 &&
+	      s.cycles <= 20 && !s.others,
+	      "pulse: with that shape the same onset is still 0.24 Nm on J7, reversed, within 40 ms, J1-J5 untouched");
+	p.leader.setContactPulseShape(60.0, 0.012, 0.0);
+	s = onset(0.2, 0.0, 1.0, 0.0, 0.3);
+	check(s.cycles == 19 && std::fabs(s.peak[1] + 0.24) < 1e-9, "pulse: the first shape again: 19 samples, as before");
+	p.leader.setRecorder(NULL);
+	lRec.close();
+	std::ifstream in(lPath, std::ios::binary);
+	std::string first, header, note;
+	std::getline(in, first);
+	std::getline(in, header);
+	std::getline(in, note);
+	std::vector<std::string> names;
+	std::stringstream ss(header);
+	for (std::string c; std::getline(ss, c, ',');) names.push_back(c);
+	int cPulse = -1, cRx = -1, cFf = -1;
+	for (size_t i = 0; i < names.size(); ++i) {
+		if (names[i] == "pulse_2") cPulse = static_cast<int>(i);
+		if (names[i] == "onsets_rx") cRx = static_cast<int>(i);
+		if (names[i] == "tau_ff_7") cFf = static_cast<int>(i);
+	}
+	check(cPulse >= 0 && cRx >= 0 && cFf >= 0, "pulse: its columns are in the leader's recording");
+	if (cPulse >= 0 && cRx >= 0 && cFf >= 0) {
+		std::vector<double> row(names.size());
+		double largest = 0.0, lastCount = 0.0;
+		bool inFf = true;
+		while (in.read(reinterpret_cast<char*>(&row[0]), sizeof(double) * row.size())) {
+			largest = std::max(largest, std::fabs(row[cPulse]));
+			lastCount = row[cRx];
+			inFf = inFf && (row[cPulse] == 0.0 || row[cFf] == row[cPulse]);
+		}
+		check(std::fabs(largest - 0.30) < 1e-9 && lastCount == static_cast<double>(contact_pulse::countFor(static_cast<unsigned long>(rep.onsets))) && inFf,
+		      "pulse: recorded as played (J7 up to 0.30 Nm, part of tau_ff), with the follower's count");
+	}
+	std::remove(lPath);
+}
+
+/* A hit let through, over the link: the follower's share travels in the
+ * packet's flags, and the leader leaves its notch out of J1-J4's force channel
+ * by it. The sensor's joint torques and its report are written here by hand. */
+void testHitThrough(int port) {
+	printf("a hit let through: pair on ports %d/%d\n", port, port + 1);
+	QuietPair p(port, 0.0);
+	p.leader.setForceNotch(35.0);
+	Probe<jt8> leaderTorque(&p.lem);
+	systems::connect(p.leader.wamJPOutput, leaderTorque.input);
+	ft_core::Report rep;
+	rep.use = 1.0;
+	systems::ExposedOutput<jt7> sensed;
+	sensed.setValue(jt7(0.0));
+	systems::connect(sensed.output, p.follower.ftTorqueIn);
+	p.follower.setFt(&rep, true, false);
+	const char* lPath = "/tmp/wam8g_loopback_hit_leader.tlog";
+	const char* fPath = "/tmp/wam8g_loopback_hit_follower.tlog";
+	TeleopRecorder lRec(lPath, LeaderWam8g::recordColumns(), "loopback test: a hit let through");
+	TeleopRecorder fRec(fPath, Follower<7>::recordColumns(), "loopback test: a hit let through");
+	p.leader.setRecorder(&lRec);
+	p.follower.setRecorder(&fRec);
+
+	cycles(&p.lem, &p.fem, 50);
+	p.leader.tryLink();
+	p.follower.tryLink();
+	cycles(&p.lem, &p.fem, 1100);  // the force channels' fade-in
+	check(p.leader.isLinked() && p.follower.isLinked(), "hit: linked");
+	jt8 rest = leaderTorque.value;
+
+	// A tap on the follower's J2: 10 Nm sensed for four cycles. What the leader's
+	// J2 gets over the next 60 cycles, with the share `hit` sent for `open` cycles.
+	bool others = false;
+	auto tap = [&](double hit, int open) {
+		std::vector<double> out;
+		for (int n = 0; n < 60; ++n) {
+			jt7 t(0.0);
+			if (n < 4) t[1] = 10.0;
+			sensed.setValue(t);
+			rep.hit = n < open ? hit : 0.0;
+			cycles(&p.lem, &p.fem, 1);
+			out.push_back(leaderTorque.value[1] - rest[1]);
+			for (int i = 4; i < 8; ++i) others = others || leaderTorque.value[i] != rest[i];
+		}
+		cycles(&p.lem, &p.fem, 150);
+		return out;
+	};
+	const std::vector<double> as = tap(0.0, 0);
+	int first = 0;
+	while (first < 60 && as[first] == 0.0) ++first;
+	double asPeak = 0.0, asSum = 0.0;
+	bool asExact = false;
+	for (int n = 0; n < 60; ++n) {
+		asPeak = std::max(asPeak, std::fabs(as[n]));
+		asSum += as[n];
+		asExact = asExact || near(as[n], 5.0);
+	}
+	check(first <= 2 && asPeak < 4.5 && !asExact && std::fabs(asSum - 20.0) < 0.5,
+	      "hit: off, a 10 Nm tap of four cycles reaches the leader's J2 through the notch (rounded, under 4.5 Nm; all of its impulse in the end)");
+
+	const std::vector<double> through = tap(1.0, 16);
+	bool square = true;
+	for (int n = 0; n < 16; ++n) square = square && near(through[n], n >= first && n < first + 4 ? 5.0 : 0.0);
+	check(square, "hit: the whole share, sent with the tap: the leader's J2 gets the tap as it is, 5 Nm for its four cycles, nothing after");
+
+	const std::vector<double> part = tap(0.6, 16);
+	bool between = true;
+	for (int n = 0; n < 16; ++n) {
+		const double plain = n >= first && n < first + 4 ? 5.0 : 0.0;
+		between = between && near(part[n], as[n] + 0.6 * (plain - as[n]));
+	}
+	check(between, "hit: a share of 0.6: six tenths of the way from the notched torque to the plain one, cycle by cycle");
+
+	const std::vector<double> brief = tap(1.0, 2);
+	bool back = true;
+	for (int n = first + 2; n < 60; ++n) back = back && near(brief[n], as[n]);
+	check(near(brief[first], 5.0) && near(brief[first + 1], 5.0) && back,
+	      "hit: sent for two cycles only: after them the notch's own torque, as if it had never been left out (it ran on)");
+	check(!others, "hit: J5-J8 untouched throughout");
+
+	// 4C off: the force channel is out, the share with it
+	p.leader.setMode(teleop_law::NO_4C);
+	cycles(&p.lem, &p.fem, 700);
+	rest = leaderTorque.value;
+	const std::vector<double> off = tap(1.0, 16);
+	bool nothing = true;
+	for (int n = 0; n < 60; ++n) nothing = nothing && off[n] == 0.0;
+	check(nothing, "hit: 4C off: nothing reaches the leader's J2, share or not");
+	p.leader.setMode(teleop_law::FULL);
+	cycles(&p.lem, &p.fem, 700);
+	rest = leaderTorque.value;
+
+	// the sensor not in the force channel (--ft log or wrist): no share is sent
+	p.follower.setFt(&rep, false, false);
+	cycles(&p.lem, &p.fem, 20);
+	const std::vector<double> unused = tap(1.0, 16);
+	nothing = true;
+	for (int n = 0; n < 60; ++n) nothing = nothing && unused[n] == 0.0;
+	check(nothing, "hit: the sensor not in J1-J4's force channel: its torque is not sent, nor the share");
+
+	p.leader.setRecorder(NULL);
+	p.follower.setRecorder(NULL);
+	lRec.close();
+	fRec.close();
+	double largest[2] = {0.0, 0.0};
+	int found = 0;
+	const char* paths[2] = {lPath, fPath};
+	const char* wanted[2] = {"hit_rx", "hit"};
+	for (int f = 0; f < 2; ++f) {
+		std::ifstream in(paths[f], std::ios::binary);
+		std::string firstLine, header, note;
+		std::getline(in, firstLine);
+		std::getline(in, header);
+		std::getline(in, note);
+		std::vector<std::string> names;
+		std::stringstream ss(header);
+		for (std::string c; std::getline(ss, c, ',');) names.push_back(c);
+		int col = -1;
+		for (size_t i = 0; i < names.size(); ++i) {
+			if (names[i] == wanted[f]) col = static_cast<int>(i);
+		}
+		if (col >= 0) {
+			++found;
+			std::vector<double> row(names.size());
+			while (in.read(reinterpret_cast<char*>(&row[0]), sizeof(double) * row.size())) {
+				if (row[col] == row[col]) largest[f] = std::max(largest[f], row[col]);
+			}
+		}
+		std::remove(paths[f]);
+	}
+	check(found == 2 && near(largest[0], 1.0) && near(largest[1], 1.0), "hit: recorded on both arms (hit on the follower, hit_rx on the leader), up to 1");
+}
+
+/* The hit's twist on the leader's wrist, and the wrist's kp in contact, over
+ * the link. The sensor's joint torques and its report are written by hand; the
+ * two position controllers stand alone (their gains are all that is looked at). */
+void testHitWrist(int port) {
+	printf("the hit's twist and the wrist's gains in contact: pair on ports %d/%d\n", port, port + 1);
+	QuietPair p(port, 0.0);
+	Probe<jt8> leaderTorque(&p.lem);
+	systems::connect(p.leader.wamJPOutput, leaderTorque.input);
+	ft_core::Report rep;
+	rep.use = 1.0;
+	systems::ExposedOutput<jt7> sensed;
+	sensed.setValue(jt7(0.0));
+	systems::connect(sensed.output, p.follower.ftTorqueIn);
+	p.follower.setFt(&rep, true, true);
+	typedef systems::PIDController<jp7, jt7> Pid7;
+	typedef systems::PIDController<jp8, jt8> Pid8;
+	Pid7 fPid;
+	Pid8 lPid;
+	Pid7::unitless_type fKp, fKd;
+	Pid8::unitless_type lKp, lKd;
+	fKp << 750, 1000, 400, 200, 30, 25, 8;
+	fKd << 10, 8, 3.3, 2.0, 0.5, 0.5, 0.05;
+	lKp << 750, 1000, 400, 200, 0, 20, 10, 10;
+	lKd << 10, 8, 3.3, 1.2, 0, 0.1, 0.1, 0.1;
+	fPid.setKp(fKp);
+	fPid.setKd(fKd);
+	lPid.setKp(lKp);
+	lPid.setKd(lKd);
+	p.follower.setContactController(&fPid);
+	p.leader.setContactController(&lPid);
+	const char* lPath = "/tmp/wam8g_loopback_twist_leader.tlog";
+	TeleopRecorder lRec(lPath, LeaderWam8g::recordColumns(), "loopback test: the hit's twist");
+	p.leader.setRecorder(&lRec);
+
+	cycles(&p.lem, &p.fem, 50);
+	p.leader.tryLink();
+	p.follower.tryLink();
+	cycles(&p.lem, &p.fem, 1100);  // the force channels' fade-in, and the wrist's measured torques into use
+	check(p.leader.isLinked() && p.follower.isLinked() && near(p.leader.getWristUse(), 1.0), "twist: linked, the wrist's measured torques in use");
+	const jt8 free = leaderTorque.value;
+
+	// a load carried on the follower's J5 and J6: nothing of it reaches the leader's wrist motors (its force channel is off)
+	jt7 load(0.0);
+	load[4] = 2.0;
+	load[5] = -1.0;
+	sensed.setValue(load);
+	cycles(&p.lem, &p.fem, 300);
+	jt8 rest = leaderTorque.value;
+	check(near(rest[5], free[5]) && near(rest[6], free[6]), "twist: a load held on the follower's wrist: nothing on the leader's wrist motors (as before)");
+
+	// a hit on top of it: `d5`, `d6` more on the follower's J5, J6 for eight cycles; the share sent for `open` cycles
+	struct Seen {
+		double j6, j7;
+		bool others;
+	};
+	auto hit = [&](double d5, double d6, double share, int open) {
+		Seen s = {0.0, 0.0, false};
+		for (int n = 0; n < 60; ++n) {
+			jt7 t(load);
+			if (n < 8) {
+				t[4] += d5;
+				t[5] += d6;
+			}
+			sensed.setValue(t);
+			rep.hitWrist = n < open ? share : 0.0;
+			cycles(&p.lem, &p.fem, 1);
+			const double a = leaderTorque.value[5] - rest[5], b = leaderTorque.value[6] - rest[6];
+			if (std::fabs(a) > std::fabs(s.j6)) s.j6 = a;
+			if (std::fabs(b) > std::fabs(s.j7)) s.j7 = b;
+			for (int i = 0; i < 5; ++i) s.others = s.others || leaderTorque.value[i] != rest[i];
+			s.others = s.others || leaderTorque.value[7] != rest[7];
+		}
+		cycles(&p.lem, &p.fem, 100);
+		return s;
+	};
+	Seen s = hit(1.5, 0.0, 0.0, 0);
+	check(s.j6 == 0.0 && s.j7 == 0.0, "twist: no share sent: a hit puts nothing on the leader's wrist motors");
+	s = hit(1.5, 0.0, 1.0, 16);
+	check(near(s.j6, 0.5) && s.j7 == 0.0, "twist: 1.5 Nm more on the follower's J5: a third of it (the handle's lever) on the leader's J6, the carried load not counted");
+	check(!s.others, "twist: J1-J5 and J8 untouched");
+	s = hit(0.0, 1.5, 1.0, 16);
+	check(near(s.j7, -0.5) && s.j6 == 0.0, "twist: on the follower's J6: the leader's J7, reversed as the wrists are coupled");
+	s = hit(6.0, 0.0, 1.0, 16);
+	check(near(s.j6, 0.8), "twist: a large one is held to the wrist force channel's 0.8 Nm");
+	s = hit(1.5, 0.0, 0.6, 16);
+	check(near(s.j6, 0.3), "twist: a share of 0.6: six tenths of it");
+	s = hit(1.5, 0.0, 1.0, 2);
+	check(near(s.j6, 0.5), "twist: the gate open for two cycles only: there for those two");
+
+	// the wrist's limit can be set: the same large hit comes further through, and the setter keeps to its range
+	p.leader.setWristLimit(1.6);
+	s = hit(6.0, 0.0, 1.0, 16);
+	check(near(s.j6, 1.6), "twist: with the wrist's limit at 1.6 Nm the large one is held to that");
+	s = hit(3.0, 0.0, 1.0, 16);
+	check(near(s.j6, 1.0), "twist: and one inside it comes whole (a third of 3 Nm)");
+	p.leader.setWristLimit(9.0);
+	const bool limitTop = p.leader.getWristLimit() == LeaderWam8g::wristLimitMost();
+	p.leader.setWristLimit(0.0);
+	check(limitTop && p.leader.getWristLimit() == LeaderWam8g::wristLimitLeast() && LeaderWam8g::wristLimitMost() == 5.8,
+	      "twist: the limit keeps to 0.2 to 5.8 Nm");
+	p.leader.setWristLimit(4.0);
+	s = hit(9.0, 0.0, 1.0, 16);
+	check(near(s.j6, 3.0), "twist: with the limit at 4 Nm a third of 9 Nm comes whole");
+	s = hit(15.0, 0.0, 1.0, 16);
+	check(near(s.j6, 4.0), "twist: and a third of 15 Nm is held to the 4 Nm");
+	p.leader.setWristLimit(LeaderWam8g::wristForceLimit());
+
+	// with the wrist's force channel on, the twist counts what the channel adds: the two together are the
+	// handle's share of the hit (not that plus the channel's), and with a carried load they stay within the limit
+	{
+		const double on[3] = {0.5, 0.5, 0.5}, off[3] = {0.0, 0.0, 0.0};
+		p.leader.setWristForce(on);
+		p.leader.setWristForceFilter(15.0, 0.0);
+		cycles(&p.lem, &p.fem, 400);
+		const jt8 held = leaderTorque.value;
+		check(near(std::fabs(held[5] - free[5]), 0.8) && near(std::fabs(held[6] - free[6]), 0.5),
+		      "channel on: the carried load on the leader's wrist motors, half of it and held to the limit");
+		rest = held;
+		s = hit(0.0, 0.6, 1.0, 16);
+		check(near(std::fabs(s.j7), 0.2) && s.j6 == 0.0,
+		      "channel on: 0.6 Nm more on the follower's J6: its third on the leader's J7 from the twist and the channel together");
+		rest = free;
+		s = hit(0.0, -6.0, 1.0, 16);
+		check(near(std::fabs(s.j7), 0.8), "channel on: a large hit on top of the carried load: channel and twist together held to 0.8 Nm");
+		p.leader.setWristLimit(1.2);
+		s = hit(0.0, -6.0, 1.0, 16);
+		check(near(std::fabs(s.j7), 1.2), "channel on: and to 1.2 Nm with the limit there");
+		p.leader.setWristLimit(LeaderWam8g::wristForceLimit());
+		p.leader.setWristForce(off);
+		p.leader.setWristForceFilter(LeaderWam8g::wristForceFilterDefault(), LeaderWam8g::wristForceDeadzoneDefault());
+		cycles(&p.lem, &p.fem, 300);
+		rest = leaderTorque.value;
+		check(near(rest[5], free[5]) && near(rest[6], free[6]), "channel off again: the leader's wrist motors as they were");
+	}
+
+	p.leader.setMode(teleop_law::NO_4C);
+	cycles(&p.lem, &p.fem, 700);
+	rest = leaderTorque.value;
+	s = hit(1.5, 0.0, 1.0, 16);
+	check(s.j6 == 0.0 && s.j7 == 0.0, "twist: 4C off: none");
+	p.leader.setMode(teleop_law::FULL);
+	cycles(&p.lem, &p.fem, 700);
+	rest = leaderTorque.value;
+	p.follower.setFt(&rep, true, false);  // the wrist's slots not sent
+	cycles(&p.lem, &p.fem, 200);
+	rest = leaderTorque.value;
+	s = hit(1.5, 0.0, 1.0, 16);
+	check(s.j6 == 0.0 && s.j7 == 0.0, "twist: the follower not sending its wrist's torques: none");
+	p.follower.setFt(&rep, true, true);
+	cycles(&p.lem, &p.fem, 400);
+
+	// the wrist's kp in contact, and at a mark
+	auto fk = [&](int j) { return fPid.getKp()[j]; };
+	auto lk = [&](int j) { return lPid.getKp()[j]; };
+	check(p.follower.getContactGainWrist() == 1.0 && p.leader.getContactGainWrist() == 1.0, "wrist gains: off unless asked for");
+	rep.onsets += 1.0;
+	cycles(&p.lem, &p.fem, 30);
+	check(fk(4) == 30.0 && fk(5) == 25.0 && lk(5) == 20.0 && lk(6) == 10.0, "wrist gains: off: a mark changes nothing");
+	p.follower.setContactGainWrist(1.6);
+	p.leader.setContactGainWrist(1.6);
+	p.follower.setContactOnset(true);  // the leader learns of marks from the onsets
+	cycles(&p.lem, &p.fem, 200);
+	check(fk(4) == 30.0 && lk(5) == 20.0, "wrist gains: on, free motion: the gains as they are");
+	rep.onsets += 1.0;
+	cycles(&p.lem, &p.fem, 14);
+	check(near(fk(4), 48.0) && near(fk(5), 40.0) && fk(6) == 8.0 && fk(0) == 750.0 && fPid.getKd()[4] == 0.5 && fPid.getKd()[5] == 0.5,
+	      "wrist gains: within 28 ms of a mark the follower's J5 and J6 kp are times 1.6; kd, J7 and the arm as they were");
+	check(near(lk(5), 32.0) && near(lk(6), 16.0) && lk(7) == 10.0 && lk(0) == 750.0 && lPid.getKd()[5] == 0.1,
+	      "wrist gains: and the leader's J6 and J7 kp, from the onset the follower sent");
+	cycles(&p.lem, &p.fem, 220);
+	check(fk(4) == 30.0 && fk(5) == 25.0 && lk(5) == 20.0 && lk(6) == 10.0, "wrist gains: 0.3 s on with no contact: back");
+	rep.contact = 1.0;
+	cycles(&p.lem, &p.fem, 60);
+	check(near(fk(4), 48.0) && near(lk(6), 16.0), "wrist gains: in contact (the level): up, and they stay");
+	cycles(&p.lem, &p.fem, 300);
+	check(near(fk(4), 48.0) && near(lk(6), 16.0), "... for as long as the contact lasts");
+	rep.contact = 0.0;
+	cycles(&p.lem, &p.fem, 60);
+	check(fk(4) == 30.0 && lk(6) == 10.0, "wrist gains: out of contact: exactly the gains they started from");
+	// a hit let through tells the leader as well, without the onsets
+	p.follower.setContactOnset(false);
+	cycles(&p.lem, &p.fem, 20);
+	rep.hitWrist = 1.0;
+	cycles(&p.lem, &p.fem, 14);
+	rep.hitWrist = 0.0;
+	check(near(lk(5), 32.0), "wrist gains: the leader also takes a hit let through as the mark");
+	cycles(&p.lem, &p.fem, 250);
+	p.follower.unlink();
+	cycles(&p.lem, &p.fem, 60);
+	check(fk(4) == 30.0 && lk(5) == 20.0, "wrist gains: unlinked: the controllers' own");
+
+	p.leader.setRecorder(NULL);
+	lRec.close();
+	std::ifstream in(lPath, std::ios::binary);
+	std::string firstLine, header, note;
+	std::getline(in, firstLine);
+	std::getline(in, header);
+	std::getline(in, note);
+	std::vector<std::string> names;
+	std::stringstream ss(header);
+	for (std::string c; std::getline(ss, c, ',');) names.push_back(c);
+	int cShare = -1, cFf = -1, cScale = -1;
+	for (size_t i = 0; i < names.size(); ++i) {
+		if (names[i] == "hit_wrist_rx") cShare = static_cast<int>(i);
+		if (names[i] == "hit_ff_1") cFf = static_cast<int>(i);
+		if (names[i] == "gain_scale_wrist") cScale = static_cast<int>(i);
+	}
+	double mostShare = 0.0, mostFf = 0.0, mostScale = 0.0;
+	if (cShare >= 0 && cFf >= 0 && cScale >= 0) {
+		std::vector<double> row(names.size());
+		while (in.read(reinterpret_cast<char*>(&row[0]), sizeof(double) * row.size())) {
+			mostShare = std::max(mostShare, row[cShare]);
+			mostFf = std::max(mostFf, std::fabs(row[cFf]));
+			mostScale = std::max(mostScale, row[cScale]);
+		}
+	}
+	check(near(mostShare, 1.0) && near(mostFf, 4.0) && near(mostScale, 1.6), "twist: recorded on the leader (share, torque up to the 4 Nm the limit was at, the wrist's scale up to 1.6)");
+	std::remove(lPath);
+}
+
+/* The wrist force channel's damper (LeaderWam8g::setWristDamping()). */
+void testWristDamper(int port) {
+	printf("the wrist force channel's damper: pair on ports %d/%d\n", port, port + 1);
+	QuietPair p(port, 0.0);
+	Probe<jt8> leaderTorque(&p.lem);
+	systems::connect(p.leader.wamJPOutput, leaderTorque.input);
+	ft_core::Report rep;
+	rep.use = 1.0;
+	systems::ExposedOutput<jt7> sensed;
+	sensed.setValue(jt7(0.0));
+	systems::connect(sensed.output, p.follower.ftTorqueIn);
+	p.follower.setFt(&rep, true, true);
+	systems::ExposedOutput<jv8> vel;
+	vel.setValue(jv8(0.0));
+	systems::forceConnect(vel.output, p.leader.wamJVIn);
+	cycles(&p.lem, &p.fem, 50);
+	p.leader.tryLink();
+	p.follower.tryLink();
+	cycles(&p.lem, &p.fem, 1100);
+	check(p.leader.isLinked() && p.follower.isLinked() && near(p.leader.getWristUse(), 1.0), "damper: linked, the wrist's measured torques in use");
+	check(p.leader.getWristDamping() == LeaderWam8g::wristDampingDefault(), "damper: 0.5 Nm s/rad per unit of gain unless set");
+	const jt8 rest = leaderTorque.value;
+
+	// leader joint `joint` (0-based) swinging at `hz` with `amp` rad/s for 1.2 s: the largest torque change on it
+	// after the high-pass has settled, the work that torque does on the joint, and whether another joint changed
+	struct Seen {
+		double most, work;
+		bool others;
+	};
+	auto swing = [&](double hz, double amp, int joint) {
+		Seen s = {0.0, 0.0, false};
+		for (int n = 0; n < 600; ++n) {
+			jv8 v(0.0);
+			v[joint] = amp * std::sin(2.0 * M_PI * hz * 0.002 * n);
+			vel.setValue(v);
+			cycles(&p.lem, &p.fem, 1);
+			const double d = leaderTorque.value[joint] - rest[joint];
+			if (n >= 250) {
+				s.most = std::max(s.most, std::fabs(d));
+				s.work += d * v[joint] * 0.002;
+			}
+			// (another wrist joint swung before still has 1e-9 of its high-pass left)
+			for (int i = 0; i < 8; ++i) s.others = s.others || (i != joint && std::fabs(leaderTorque.value[i] - rest[i]) > 1e-6);
+		}
+		vel.setValue(jv8(0.0));
+		cycles(&p.lem, &p.fem, 300);
+		return s;
+	};
+	Seen s = swing(10.0, 2.0, 6);
+	check(s.most == 0.0 && !s.others, "damper: nothing while the wrist force gain is 0");
+	const double on[3] = {0.5, 0.5, 0.5}, off[3] = {0.0, 0.0, 0.0};
+	p.leader.setWristForce(on);
+	cycles(&p.lem, &p.fem, 50);
+	s = swing(10.0, 2.0, 6);
+	check(s.most > 0.41 && s.most < 0.45 && s.work < -0.05 && !s.others,
+	      "damper: gain 0.5, J7 at 10 Hz and 2 rad/s: 0.43 Nm (0.25 Nm s/rad through the 5 Hz high-pass), taking energy out, J7 only");
+	s = swing(1.0, 2.0, 6);
+	check(s.most > 0.07 && s.most < 0.12, "damper: the same swing at 1 Hz: a fifth of it");
+	s = swing(10.0, 2.0, 5);
+	check(s.most > 0.41 && s.most < 0.45 && s.work < 0.0 && !s.others, "damper: J6 alike");
+	s = swing(10.0, 20.0, 6);
+	check(near(s.most, 3.0) && s.work < 0.0, "damper: held to 3 Nm (at 1 Nm a swing past 2.5 rad/s outran it)");
+	p.leader.setWristDamping(1.0);
+	s = swing(10.0, 1.0, 6);
+	check(s.most > 0.41 && s.most < 0.45, "damper: 1.0 Nm s/rad per unit of gain: twice the torque for the speed");
+	p.leader.setWristDamping(7.0);
+	const bool top = p.leader.getWristDamping() == LeaderWam8g::wristDampingMost();
+	p.leader.setWristDamping(0.0);
+	s = swing(10.0, 2.0, 6);
+	check(top && s.most == 0.0, "damper: the setter keeps to 0 to 1, and 0 is off");
+	p.leader.setWristDamping(LeaderWam8g::wristDampingDefault());
+	p.leader.setMode(teleop_law::NO_4C);
+	cycles(&p.lem, &p.fem, 700);
+	const jt8 quiet = leaderTorque.value;
+	{
+		double most = 0.0;
+		for (int n = 0; n < 300; ++n) {
+			jv8 v(0.0);
+			v[6] = 2.0 * std::sin(2.0 * M_PI * 10.0 * 0.002 * n);
+			vel.setValue(v);
+			cycles(&p.lem, &p.fem, 1);
+			most = std::max(most, std::fabs(leaderTorque.value[6] - quiet[6]));
+		}
+		check(most == 0.0, "damper: 4C off: none, like the channel");
+	}
+	p.leader.setWristForce(off);
+}
+
+/* --force-fast (teleop_law::ForceShelf) in the leader: the follower senses the same torque on J2 and J4; J2's force
+ * channel is left whole and is the reference for J4's. */
+void testForceFast(int port) {
+	printf("the force channel's fast part on J4: pair on ports %d/%d\n", port, port + 1);
+	QuietPair p(port, 0.0);
+	Probe<jt8> leaderTorque(&p.lem);
+	systems::connect(p.leader.wamJPOutput, leaderTorque.input);
+	ft_core::Report rep;
+	rep.use = 1.0;
+	systems::ExposedOutput<jt7> sensed;
+	sensed.setValue(jt7(0.0));
+	systems::connect(sensed.output, p.follower.ftTorqueIn);
+	p.follower.setFt(&rep, true, false);
+	cycles(&p.lem, &p.fem, 50);
+	p.leader.tryLink();
+	p.follower.tryLink();
+	cycles(&p.lem, &p.fem, 1100);  // the force channels' fade-in
+	check(p.leader.isLinked() && p.follower.isLinked(), "fast part: linked");
+	bool unset = true;
+	for (int i = 0; i < 4; ++i) unset = unset && p.leader.getForceFast(i) == 1.0;
+	check(unset, "fast part: whole on J1-J4 unless set");
+	const jt8 rest = leaderTorque.value;
+
+	// `amp` Nm sensed on J2 and J4 at `hz` (0: steady) for `n` cycles: rms of the leader's J4 and J2 torque change over
+	// the last `last` cycles, the largest J4 - J2 difference over them, and whether J1, J3 or J5-J8 moved
+	struct Seen {
+		double j4, j2, diff;
+		bool others;
+	};
+	auto drive = [&](double hz, double amp, int n, int last) {
+		Seen s = {0.0, 0.0, 0.0, false};
+		for (int k = 0; k < n; ++k) {
+			const double x = hz > 0.0 ? amp * std::sin(2.0 * M_PI * hz * 0.002 * k) : amp;
+			jt7 t(0.0);
+			t[1] = x;
+			t[3] = x;
+			sensed.setValue(t);
+			cycles(&p.lem, &p.fem, 1);
+			const double d2 = leaderTorque.value[1] - rest[1], d4 = leaderTorque.value[3] - rest[3];
+			if (k >= n - last) {
+				s.j4 += d4 * d4 / last;
+				s.j2 += d2 * d2 / last;
+				s.diff = std::max(s.diff, std::fabs(d4 - d2));
+			}
+			for (int i = 0; i < 8; ++i) s.others = s.others || (i != 1 && i != 3 && leaderTorque.value[i] != rest[i]);
+		}
+		s.j4 = std::sqrt(s.j4);
+		s.j2 = std::sqrt(s.j2);
+		sensed.setValue(jt7(0.0));
+		cycles(&p.lem, &p.fem, 1500);
+		return s;
+	};
+	Seen s = drive(12.0, 4.0, 500, 250);
+	check(s.j2 > 0.5 && s.diff == 0.0 && !s.others, "fast part: unset, J4 gets exactly what J2 gets at 12 Hz; J1, J3, J5-J8 untouched");
+
+	p.leader.setForceFast(3, 0.2);
+	check(p.leader.getForceFast(3) == 0.2 && p.leader.getForceFast(1) == 1.0, "fast part: J4 set to 0.2, J2 still whole");
+	s = drive(0.0, 3.0, 2000, 100);
+	check(s.j2 > 1.0 && std::fabs(s.j4 - s.j2) < 0.01 * s.j2, "fast part: a steady 3 Nm reaches J4 whole (within 1 % after 4 s)");
+	s = drive(12.0, 4.0, 1000, 500);
+	check(s.j4 / s.j2 > 0.2 && s.j4 / s.j2 < 0.32 && !s.others, "fast part: at 12 Hz J4 gets a quarter of J2's (0.26 by the formula)");
+	s = drive(1.0, 4.0, 2500, 1500);
+	check(s.j4 / s.j2 > 0.85 && s.j4 / s.j2 < 0.95, "fast part: at 1 Hz nine tenths (0.90)");
+
+	p.leader.setForceFast(3, 0.0);
+	const bool least = p.leader.getForceFast(3) == LeaderWam8g::forceFastLeast();
+	p.leader.setForceFast(3, 3.0);
+	const bool most = p.leader.getForceFast(3) == 1.0;
+	p.leader.setForceFast(7, 0.5);
+	p.leader.setForceFast(-1, 0.5);
+	bool kept = true;
+	for (int i = 0; i < 4; ++i) kept = kept && p.leader.getForceFast(i) == 1.0;
+	check(least && most && kept, "fast part: the setter keeps to 0.1 to 1 and to J1-J4");
+	s = drive(12.0, 4.0, 500, 500);
+	printf("  (back to 1: largest J4 - J2 difference %.3g Nm)\n", s.diff);
+	check(s.diff < 1e-9, "fast part: back to 1: J4 as J2 again from the first cycle (to rounding: J4's history downstream differs)");
+}
+
+/* The operator's arm carried (lib/arm_support.h) in the leader: on armOutput, the torque the arm gets, and not on
+ * wamJPOutput, which is what the external-torque estimate is given. */
+void testArmSupport(int port) {
+	printf("the arm support: pair on ports %d/%d\n", port, port + 1);
+	QuietPair p(port, 0.0);
+	Probe<jt8> plain(&p.lem), arm(&p.lem);
+	systems::connect(p.leader.wamJPOutput, plain.input);
+	systems::connect(p.leader.armOutput, arm.input);
+	cycles(&p.lem, &p.fem, 50);
+	p.leader.setArmSupport(20.0, 0.12);
+	cycles(&p.lem, &p.fem, 200);
+	bool same = true;
+	for (int i = 0; i < 8; ++i) same = same && arm.value[i] == plain.value[i];
+	check(same && p.leader.armSupportNow() == 0.0, "arm support: set but not linked: none, the arm gets what it got");
+	p.leader.tryLink();
+	p.follower.tryLink();
+	cycles(&p.lem, &p.fem, 1300);  // linked; 20 N are in after 2 s
+	const jp8 pose = QuietPair::leaderPose();
+	const double q[4] = {pose[0], pose[1], pose[2], pose[3]};
+	double lift[4];
+	arm_support::liftPerNewton(q, 0.12, lift);
+	bool arms = true, wrist = true;
+	for (int j = 0; j < 4; ++j) arms = arms && near(arm.value[j] - plain.value[j], 20.0 * lift[j]);
+	for (int j = 4; j < 8; ++j) wrist = wrist && arm.value[j] == plain.value[j];
+	check(p.leader.isLinked() && arms && wrist && near(p.leader.armSupportNow(), 20.0) && std::fabs(lift[1]) > 0.3,
+	      "arm support: linked, 20 N at 0.12 m along the forearm: 20 x the point's rise per radian on J1-J4 of what the arm gets, J5-J8 untouched");
+	const jt8 with = plain.value;
+	p.leader.setArmSupport(0.0, 0.12);
+	cycles(&p.lem, &p.fem, 300);
+	bool told = true;
+	for (int i = 0; i < 8; ++i) told = told && near(plain.value[i], with[i]) && arm.value[i] == plain.value[i];
+	check(told && p.leader.armSupportNow() == 0.0, "arm support: what the estimate is given is the same with it and without; set to 0 it is gone within 0.6 s");
+	// it ends with the link, and does not come back with the next one
+	p.leader.setArmSupport(16.0, 0.12);
+	cycles(&p.lem, &p.fem, 400);
+	const double before = p.leader.armSupportNow();
+	p.leader.unlink();
+	cycles(&p.lem, &p.fem, 300);
+	const bool ended = p.leader.getArmSupport() == 0.0 && p.leader.armSupportNow() == 0.0;
+	p.leader.tryLink();
+	cycles(&p.lem, &p.fem, 500);
+	bool none = true;
+	for (int i = 0; i < 8; ++i) none = none && arm.value[i] == plain.value[i];
+	check(before > 7.0 && ended && p.leader.isLinked() && none && p.leader.getArmSupport() == 0.0,
+	      "arm support: unlinked, it is set to 0 and gone within 0.6 s; linked again it stays off until it is set");
+	p.leader.setArmSupport(100.0, 1.0);
+	const bool most = p.leader.getArmSupport() == arm_support::forceMost() && p.leader.getArmSupportAlong() == arm_support::alongMost();
+	p.leader.setArmSupportElbow(0.5);
+	const bool elbowMost = p.leader.getArmSupportElbow() == arm_support::elbowMost();
+	p.leader.setArmSupportElbow(-0.5);
+	check(elbowMost && p.leader.getArmSupportElbow() == 0.0, "arm support: the elbow setter keeps to 0 to 0.30 m");
+	p.leader.setArmSupport(-3.0, -1.0);
+	check(most && p.leader.getArmSupport() == 0.0 && p.leader.getArmSupportAlong() == 0.0, "arm support: the setter keeps to 0 to 40 N and 0 to 0.30 m");
+}
+
+/* The feed guard (lib/feed_guard.h) in the leader: a force channel that pushes a joint along its own swing is held
+ * back on that joint, and only there. The leader's joints swing as told; the follower's sensed torques are set so
+ * that the channel's torque goes with the joint's speed. */
+void testFeedGuard(int port) {
+	printf("the feed guard: pair on ports %d/%d\n", port, port + 1);
+	auto about = [](double a, double b, double tol) { return std::fabs(a - b) < tol; };
+	QuietPair p(port, 0.0);
+	Probe<jt8> leaderTorque(&p.lem);
+	systems::connect(p.leader.wamJPOutput, leaderTorque.input);
+	ft_core::Report rep;
+	rep.use = 1.0;
+	systems::ExposedOutput<jt7> sensed;
+	sensed.setValue(jt7(0.0));
+	systems::connect(sensed.output, p.follower.ftTorqueIn);
+	p.follower.setFt(&rep, true, true);
+	systems::ExposedOutput<jp8> angle;
+	angle.setValue(p.ljp);
+	systems::forceConnect(angle.output, p.leader.wamJPIn);
+	cycles(&p.lem, &p.fem, 50);
+	p.leader.tryLink();
+	p.follower.tryLink();
+	cycles(&p.lem, &p.fem, 1100);
+	check(p.leader.isLinked() && p.follower.isLinked(), "feed guard: linked");
+	check(p.leader.getFeedGuardArm() == LeaderWam8g::feedGuardArmDefault() && p.leader.getFeedGuardWrist() == LeaderWam8g::feedGuardWristDefault() &&
+	      LeaderWam8g::feedGuardArmDefault() == 0.15 && LeaderWam8g::feedGuardWristDefault() == 0.05,
+	      "feed guard: on unless told, 0.15 J for the arm and 0.05 J for the wrist");
+	check(p.leader.getFeedDampingArm() == 0.03 && p.leader.getFeedDampingWrist() == 0.01 && LeaderWam8g::feedGuardArmDampMost(0) == 10.0 &&
+	      LeaderWam8g::feedGuardArmDampMost(3) == 2.4, "feed guard: its damping on unless told, from 0.03 and 0.01 J; at most 10, 8, 3.3, 2.4 Nm s/rad on J1-J4");
+	p.leader.setFeedDamping(0.0, 0.0);  // first the hold by itself
+	bool all = true;
+	for (int j = 0; j < 7; ++j) all = all && p.leader.feedGuardShare(j) == 1.0 && p.leader.feedGuardBouts(j) == 0;
+	check(all, "feed guard: every share 1 at the start");
+	const double gains[3] = {0.8, 0.8, 0.8}, none[3] = {0.0, 0.0, 0.0};
+	p.leader.setWristForce(gains);
+	p.leader.setWristLimit(4.5);
+	cycles(&p.lem, &p.fem, 200);
+	const jt8 rest = leaderTorque.value;
+
+	// leader joint `joint` swings `amp` rad at `hz` for n cycles while the follower's slot `slot` reads `torque` Nm
+	// a quarter of a cycle ahead (`way` +1) or behind (-1). Returns the largest change of the leader's torque on
+	// that joint over the last 100 cycles.
+	auto swing = [&](int joint, int slot, double hz, double amp, double torque, int way, int n) {
+		double most = 0.0;
+		for (int i = 0; i < n; ++i) {
+			const double w = 2.0 * M_PI * hz * 0.002 * i;
+			jp8 q = p.ljp;
+			q[joint] += amp * std::sin(w);
+			angle.setValue(q);
+			jt7 t(0.0);
+			t[slot] = way * torque * std::cos(w);
+			sensed.setValue(t);
+			cycles(&p.lem, &p.fem, 1);
+			if (i >= n - 100) most = std::max(most, std::fabs(leaderTorque.value[joint] - rest[joint]));
+		}
+		return most;
+	};
+	auto settle = [&](int n) {
+		angle.setValue(p.ljp);
+		sensed.setValue(jt7(0.0));
+		cycles(&p.lem, &p.fem, n);
+	};
+
+	// The wrist: the leader's J7 (index 6) with the follower's J6 (slot 5). Which sign of the sensed torque pushes
+	// J7 along is found here: one way the channel feeds the swing, the other way it takes from it.
+	double before[2], after[2], share[2];
+	unsigned long bouts[2];
+	for (int k = 0; k < 2; ++k) {
+		const int way = k == 0 ? 1 : -1;
+		p.leader.setFeedGuard(0.0, 0.0);
+		before[k] = swing(6, 5, 11.7, 0.050, 2.0, way, 300);
+		settle(600);
+		p.leader.setFeedGuard(LeaderWam8g::feedGuardArmDefault(), LeaderWam8g::feedGuardWristDefault());
+		const unsigned long had = p.leader.feedGuardBouts(5);
+		after[k] = swing(6, 5, 11.7, 0.050, 2.0, way, 300);
+		share[k] = p.leader.feedGuardShare(5);
+		bouts[k] = p.leader.feedGuardBouts(5) - had;
+		p.leader.setFeedGuard(0.0, 0.0);
+		settle(600);
+	}
+	const int fed = share[0] < share[1] ? 0 : 1, damped = 1 - fed;
+	printf("    the wrist's channel pushing J7 along a 50 mrad swing at 11.7 Hz: %.2f Nm without the guard, %.2f Nm with it (share %.2f)\n",
+	       before[fed], after[fed], share[fed]);
+	check(before[0] > 0.8 && about(before[0], before[1], 0.05), "feed guard: off, the wrist's channel plays the swing's torque whichever way it goes");
+	check(share[fed] < 0.25 && bouts[fed] == 1 && after[fed] < 0.3 * before[fed], "feed guard: the channel pushing J7 along its swing: held back to a fifth, one bout");
+	check(share[damped] == 1.0 && bouts[damped] == 0 && about(after[damped], before[damped], 0.02), "feed guard: the same torque against the swing: left alone");
+	p.leader.setFeedGuard(LeaderWam8g::feedGuardArmDefault(), LeaderWam8g::feedGuardWristDefault());
+	swing(6, 5, 11.7, 0.050, 2.0, fed == 0 ? 1 : -1, 300);
+	bool others = true;
+	for (int j = 0; j < 7; ++j) others = others && (j == 5 || p.leader.feedGuardShare(j) == 1.0);
+	check(p.leader.feedGuardShare(5) < 0.25 && others, "feed guard: J7's share alone; J1-J4, J6 and J8 keep theirs");
+	settle(400);
+	check(p.leader.feedGuardShare(5) < 0.25, "feed guard: the swing over, still held back 0.8 s later");
+	settle(2200);
+	check(p.leader.feedGuardShare(5) == 1.0, "feed guard: ... and all of the channel again within 5 s");
+
+	// The arm: J4 (index 3, the follower's slot 3) at 13.7 Hz.
+	p.leader.setWristForce(none);
+	settle(200);
+	const jt8 armRest = leaderTorque.value;
+	double armBefore[2], armAfter[2], armShare[2];
+	for (int k = 0; k < 2; ++k) {
+		const int way = k == 0 ? 1 : -1;
+		auto run = [&](int n) {
+			double most = 0.0;
+			for (int i = 0; i < n; ++i) {
+				const double w = 2.0 * M_PI * 13.7 * 0.002 * i;
+				jp8 q = p.ljp;
+				q[3] += 0.015 * std::sin(w);
+				angle.setValue(q);
+				jt7 t(0.0);
+				t[3] = way * 12.0 * std::cos(w);
+				sensed.setValue(t);
+				cycles(&p.lem, &p.fem, 1);
+				if (i >= n - 100) most = std::max(most, std::fabs(leaderTorque.value[3] - armRest[3]));
+			}
+			return most;
+		};
+		p.leader.setFeedGuard(0.0, 0.0);
+		armBefore[k] = run(300);
+		settle(600);
+		p.leader.setFeedGuard(LeaderWam8g::feedGuardArmDefault(), LeaderWam8g::feedGuardWristDefault());
+		armAfter[k] = run(300);
+		armShare[k] = p.leader.feedGuardShare(3);
+		p.leader.setFeedGuard(0.0, 0.0);
+		settle(600);
+	}
+	const int armFed = armShare[0] < armShare[1] ? 0 : 1;
+	printf("    the arm's channel pushing J4 along a 15 mrad swing at 13.7 Hz: %.2f Nm without the guard, %.2f Nm with it (share %.2f)\n",
+	       armBefore[armFed], armAfter[armFed], armShare[armFed]);
+	check(armBefore[armFed] > 2.0 && about(armShare[armFed], 0.3, 1e-9) && armAfter[armFed] < 0.35 * armBefore[armFed],
+	      "feed guard: the arm's channel pushing J4 along its swing: held back to its floor, 0.3");
+	check(armShare[1 - armFed] == 1.0 && about(armAfter[1 - armFed], armBefore[1 - armFed], 0.05 * armBefore[1 - armFed] + 0.02),
+	      "feed guard: the same torque against J4's swing: left alone");
+	p.leader.setFeedGuard(9.0, 9.0);
+	check(p.leader.getFeedGuardArm() == 9.0, "feed guard: the thresholds are set as given");
+
+	// The damping by itself (the hold off): the joint gets a torque against its swing, by as much as the channel
+	// feeds it and no more than the joint's most; the channel's own torque stays whole.
+	p.leader.setFeedGuard(0.0, 0.0);
+	settle(600);
+	// work on leader joint `joint` by the change of its torque over n cycles of the swing, and the largest change
+	auto work = [&](int joint, int slot, double hz, double amp, double torque, int way, int n, const jt8& from, double* most) {
+		double sum = 0.0;
+		*most = 0.0;
+		for (int i = 0; i < n; ++i) {
+			const double w = 2.0 * M_PI * hz * 0.002 * i;
+			jp8 q = p.ljp;
+			q[joint] += amp * std::sin(w);
+			angle.setValue(q);
+			jt7 t(0.0);
+			t[slot] = way * torque * std::cos(w);
+			sensed.setValue(t);
+			cycles(&p.lem, &p.fem, 1);
+			const double d = leaderTorque.value[joint] - from[joint];
+			if (i >= n / 2) {
+				sum += d * amp * 2.0 * M_PI * hz * std::cos(w) * 0.002;
+				*most = std::max(*most, std::fabs(d));
+			}
+		}
+		return sum;
+	};
+	const int armWay = armFed == 0 ? 1 : -1;
+	double mostOff, mostOn;
+	const double fedOff = work(3, 3, 13.7, 0.015, 12.0, armWay, 400, armRest, &mostOff);
+	settle(600);
+	p.leader.setFeedDamping(LeaderWam8g::feedDampingArmDefault(), LeaderWam8g::feedDampingWristDefault());
+	const double fedOn = work(3, 3, 13.7, 0.015, 12.0, armWay, 400, armRest, &mostOn);
+	printf("    the arm's channel pushing J4 along (0.4 s): %.2f J into the swing without the damping, %.2f J with it (damping %.2f Nm s/rad)\n",
+	       fedOff, fedOn, p.leader.feedGuardDamping(3));
+	check(fedOff > 0.5 && fedOn < fedOff - 0.5 && about(p.leader.feedGuardDamping(3), 2.4, 1e-9) && p.leader.feedGuardShare(3) == 1.0 &&
+	      p.leader.feedGuardDampings(3) == 1, "feed guard: J4 damped at its most (2.4 Nm s/rad): energy taken out of the swing, the share untouched");
+	bool othersDamped = false;
+	for (int j = 0; j < 7; ++j) othersDamped = othersDamped || (j != 3 && p.leader.feedGuardDamping(j) != 0.0);
+	check(!othersDamped, "feed guard: no other joint damped");
+	settle(4000);
+	check(p.leader.feedGuardDamping(3) < 0.05, "feed guard: out of contact, the damping is gone within 8 s (the energy dies away, then a second's time constant)");
+	// the wrist's J7
+	p.leader.setWristForce(gains);
+	settle(600);
+	const jt8 wristRest = leaderTorque.value;
+	const int wristWay = fed == 0 ? 1 : -1;
+	p.leader.setFeedDamping(0.0, 0.0);
+	const double wOff = work(6, 5, 11.7, 0.020, 1.0, wristWay, 400, wristRest, &mostOff);
+	settle(600);
+	p.leader.setFeedDamping(LeaderWam8g::feedDampingArmDefault(), LeaderWam8g::feedDampingWristDefault());
+	const double wOn = work(6, 5, 11.7, 0.020, 1.0, wristWay, 400, wristRest, &mostOn);
+	printf("    the wrist's channel pushing J7 along a 20 mrad swing (0.4 s): %.3f J without the damping, %.3f J with it (damping %.2f Nm s/rad)\n",
+	       wOff, wOn, p.leader.feedGuardDamping(5));
+	check(wOff > 0.05 && wOn < 0.0 && p.leader.feedGuardDamping(5) > 0.3 && p.leader.feedGuardDamping(5) <= 1.0 && p.leader.feedGuardShare(5) == 1.0,
+	      "feed guard: J7 damped by more than the channel puts in: the swing loses energy, the share untouched");
+	check(mostOn <= LeaderWam8g::wristLimitMost() && p.leader.getFeedDampingWrist() == 0.01, "feed guard: within the wrist's bounds");
+
+	// The damping from the first touch (setFeedDampingFloor()): J7 alone, while the follower's contact level is up,
+	// before any swing has shown.
+	check(LeaderWam8g::feedDampingFloorDefault(0) == 0.0 && LeaderWam8g::feedDampingFloorDefault(1) == 0.5 && LeaderWam8g::feedDampingFloorDefault(2) == 0.0 &&
+	      p.leader.getFeedDampingFloor(0) == 0.0 && p.leader.getFeedDampingFloor(1) == 0.5 && p.leader.getFeedDampingFloor(2) == 0.0,
+	      "feed guard: from the first touch J7 is damped by at least 0.5 Nm s/rad unless told; J6 and J8 by none");
+	settle(4000);
+	check(p.leader.feedGuardDamping(5) < 0.02, "feed guard: no contact, J7's damping from the swing before is gone");
+	const jt8 floorRest = leaderTorque.value;
+	const double ringOff = work(6, 5, 12.5, 0.010, 0.0, 1, 400, floorRest, &mostOff);
+	settle(100);
+	const unsigned long floorHad = p.leader.feedGuardDampings(5);
+	rep.contact = 1.0;
+	cycles(&p.lem, &p.fem, 60);
+	bool floorOthers = false;
+	for (int j = 0; j < 7; ++j) floorOthers = floorOthers || (j != 5 && p.leader.feedGuardDamping(j) != 0.0);
+	check(about(p.leader.feedGuardDamping(5), 0.5, 1e-9) && !floorOthers && p.leader.feedGuardDampings(5) == floorHad,
+	      "feed guard: the contact level up, nothing swinging: J7 damped at 0.5 Nm s/rad within 0.12 s, no other joint");
+	const double ringOn = work(6, 5, 12.5, 0.010, 0.0, 1, 400, floorRest, &mostOn);
+	printf("    J7 swinging 10 mrad at 12.5 Hz in contact with nothing from the channel (0.4 s): %.3f J by the leader's torque without the floor's damping, %.3f J with it\n",
+	       ringOff, ringOn);
+	check(ringOn < ringOff - 0.04 && ringOn > ringOff - 0.08 && mostOn <= LeaderWam8g::wristLimitMost(),
+	      "feed guard: ... and a ring passed through loses 0.06 J more in 0.4 s (0.5 Nm s/rad on 0.56 rad/s rms)");
+	settle(100);
+	p.leader.setFeedDampingFloor(1, 0.0);
+	cycles(&p.lem, &p.fem, 60);
+	check(p.leader.feedGuardDamping(5) == 0.0, "feed guard: the floor at 0: no damping in contact until a swing shows");
+	p.leader.setFeedDampingFloor(1, 0.3);
+	cycles(&p.lem, &p.fem, 60);
+	check(about(p.leader.feedGuardDamping(5), 0.3, 1e-9), "feed guard: ... at 0.3: 0.3 Nm s/rad");
+	p.leader.setFeedDampingFloor(1, 7.0);
+	p.leader.setFeedDampingFloor(3, 0.4);
+	check(p.leader.getFeedDampingFloor(1) == 0.5 && p.leader.getFeedDampingMost(1) == 0.5 && LeaderWam8g::feedGuardWristDampMost(1) == 0.5 &&
+	      p.leader.getFeedDampingFloor(2) == 0.0, "feed guard: the floor is held to its joint's most (J7: 0.5 Nm s/rad); a joint that is not there changes nothing");
+	check(p.leader.getFeedDampingMost(0) == 0.4 && p.leader.getFeedDampingMost(2) == 0.0, "feed guard: the most the wrist is damped: 0.4 on J6, none on J8, unless set");
+	p.leader.setFeedDampingMost(1, 1.0);
+	p.leader.setFeedDampingFloor(1, 0.8);
+	cycles(&p.lem, &p.fem, 60);
+	const bool raised = about(p.leader.feedGuardDamping(5), 0.8, 1e-9);
+	p.leader.setFeedDampingMost(1, 0.5);
+	cycles(&p.lem, &p.fem, 2);
+	check(raised && p.leader.getFeedDampingFloor(1) == 0.5 && about(p.leader.feedGuardDamping(5), 0.5, 1e-9),
+	      "feed guard: the most raised to 1 lets the floor up to 0.8; taken back to 0.5 it takes the floor and the damping down with it at once");
+	p.leader.setFeedDampingMost(1, 7.0);
+	p.leader.setFeedDampingMost(5, 0.3);
+	const bool held = p.leader.getFeedDampingMost(1) == 1.0;
+	p.leader.setFeedDampingMost(1, LeaderWam8g::feedGuardWristDampMost(1));
+	check(held && p.leader.getFeedDampingMost(1) == 0.5, "feed guard: the most is held to 0 to 1; a joint that is not there changes nothing");
+	p.leader.setFeedDampingFloor(1, 0.5);
+	p.leader.setFeedDamping(0.0, 0.0);
+	cycles(&p.lem, &p.fem, 60);
+	check(p.leader.feedGuardDamping(5) == 0.0, "feed guard: the damping switched off: the floor's with it");
+	p.leader.setFeedDamping(LeaderWam8g::feedDampingArmDefault(), LeaderWam8g::feedDampingWristDefault());
+	cycles(&p.lem, &p.fem, 60);
+	check(about(p.leader.feedGuardDamping(5), 0.5, 1e-9), "feed guard: ... and on again: there again");
+	rep.contact = 0.0;
+	settle(4000);
+	check(p.leader.feedGuardDamping(5) < 0.02, "feed guard: out of contact it is gone within 8 s");
+	p.leader.setWristForce(none);
+	p.leader.setFeedGuard(LeaderWam8g::feedGuardArmDefault(), LeaderWam8g::feedGuardWristDefault());
+}
+
+/* The contact's vibration (lib/ft_core.h, Vibration): FtTorques makes it from
+ * the sensor's readings; the follower sends it in the packet's tail; the
+ * leader plays it on J6-J8 within its bounds, and its guard switches it off
+ * when it sustains itself. */
+void testVibrationSystem() {
+	printf("the contact's vibration: FtTorques\n");
+	libconfig::Config config;
+	config.readString(FOLLOWER_KINEMATICS);
+	math::Kinematics<7> kin(config.lookup("kinematics"));
+	systems::ManualExecutionManager em(0.002);
+	jp7 q;
+	q << 0.3, -0.7, 0.4, 1.9, -0.6, 0.5, 0.8;
+	systems::Constant<jp7> jp(q);
+	systems::Constant<jv7> jv(jv7(0.0));
+	systems::KinematicsBase<7> kinBase(config.lookup("kinematics"));
+	systems::connect(jp.output, kinBase.jpInput);
+	systems::connect(jv.output, kinBase.jvInput);
+	FakeFt sensor;
+	ft_core::Limits limits;
+	FtTorques<7> ft(&sensor, ft_core::Tool(), limits, 0.002);
+	systems::connect(kinBase.kinOutput, ft.kinInput);
+	Probe<jt7> tau(&em);
+	systems::connect(ft.output, tau.input);
+	ft.startZero(0.1);
+	cycles(&em, NULL, 600);
+	check(!ft.getVibration() && ft.getVibrationHz() == ft_core::Vibration::hzDefault() && ft.getVibrationGate() == ft_core::Vibration::gateDefault(),
+	      "vibration: off unless switched on; 80 Hz and 0.5 N unless set");
+
+	// a 160 Hz tone on the sensor: 6 N across the tool, 4 N along it, 0.2 Nm
+	auto run = [&](int n, double* peak, double* axial, jt7* outPeak) {
+		for (int k = 0; k < 3; ++k) peak[k] = 0.0;
+		*axial = 0.0;
+		outPeak->setZero();
+		for (int i = 0; i < n; ++i) {
+			const double s = std::sin(2.0 * M_PI * 160.0 * 0.002 * i);
+			sensor.force[0] = 6.0 * s;
+			sensor.force[1] = 0.0;
+			sensor.force[2] = 4.0 * s;
+			sensor.torque[0] = 0.0;
+			sensor.torque[1] = 0.2 * s;
+			sensor.torque[2] = 0.0;
+			cycles(&em, NULL, 1);
+			if (i > n / 2) {
+				for (int k = 0; k < 3; ++k) peak[k] = std::max(peak[k], std::fabs(ft.report().vib[k]));
+				*axial = std::max(*axial, std::fabs(ft.report().vibAxial));
+				for (int j = 0; j < 7; ++j) (*outPeak)[j] = std::max((*outPeak)[j], std::fabs(tau.value[j]));
+			}
+		}
+	};
+	double peak[3], axial;
+	jt7 offOut, onOut;
+	run(500, peak, &axial, &offOut);
+	check(peak[0] == 0.0 && peak[1] == 0.0 && peak[2] == 0.0 && axial == 0.0 && ft.report().vibOn == 0.0, "vibration: off, nothing in the report");
+	ft.setVibration(true);
+	run(500, peak, &axial, &onOut);
+	const double f[3] = {6.0, 0.0, 4.0}, n[3] = {0.0, 0.2, 0.0};
+	const jt7 want = wrenchTorques(kin, q, f, n);
+	// 0.98 of a 160 Hz tone passes the two high-passes (test_contact_pulse.cpp)
+	bool match = true;
+	for (int k = 0; k < 3; ++k) match = match && std::fabs(peak[k] - 0.984 * std::fabs(want[4 + k])) < 0.02 * std::fabs(want[4 + k]) + 1e-3;
+	printf("    a 160 Hz tone: %.3f %.3f %.3f Nm on J5-J7 (J^T of its wrench: %.3f %.3f %.3f), %.3f Nm for the part along the tool\n",
+	       peak[0], peak[1], peak[2], std::fabs(want[4]), std::fabs(want[5]), std::fabs(want[6]), axial);
+	check(match && ft.report().vibOn == 1.0, "vibration: on, a 160 Hz tone comes out as J^T of its wrench on J5-J7");
+	check(std::fabs(axial - 0.984 * 0.22 * 4.0) < 0.02, "vibration: its part along the tool's axis, as if across the fingertips' 0.22 m");
+	bool same = true;
+	for (int j = 0; j < 7; ++j) same = same && onOut[j] == offOut[j];
+	check(same, "vibration: the torques FtTorques puts out are not changed by it");
+	ft.setVibrationShape(500.0, 99.0);
+	check(ft.getVibrationHz() == ft_core::Vibration::hzMost() && ft.getVibrationGate() == ft_core::Vibration::gateMost(), "vibration: its frequency and gate are held to their ranges");
+	ft.setVibrationShape(ft_core::Vibration::hzDefault(), ft_core::Vibration::gateDefault());
+	sensor.answering = false;
+	cycles(&em, NULL, 80);
+	check(ft.report().vib[0] == 0.0 && ft.report().vib[1] == 0.0 && ft.report().vibAxial == 0.0, "vibration: nothing once the sensor stops answering");
+}
+
+void testVibration(int port) {
+	printf("the contact's vibration: pair on ports %d/%d\n", port, port + 1);
+	QuietPair p(port, 0.0);
+	Probe<jt8> leaderTorque(&p.lem);
+	systems::connect(p.leader.wamJPOutput, leaderTorque.input);
+	ft_core::Report rep;  // the follower's sensor report, written here by hand
+	rep.use = 1.0;
+	systems::Constant<jt7> noTorque(jt7(0.0));
+	systems::connect(noTorque.output, p.follower.ftTorqueIn);
+	p.follower.setFt(&rep, true, true);
+	cycles(&p.lem, &p.fem, 50);
+	p.leader.tryLink();
+	p.follower.tryLink();
+	cycles(&p.lem, &p.fem, 1100);
+	check(p.leader.isLinked() && p.follower.isLinked(), "vibration: linked");
+	auto about = [](double a, double b, double tol) { return std::fabs(a - b) < tol; };
+	check(p.leader.getWristVibration() == 0.0 && p.leader.getWristVibrationMost() == LeaderWam8g::wristVibrationMostDefault() &&
+	      !p.leader.wristVibrationArriving(),
+	      "vibration: the leader's gain is 0 unless set, 1 Nm at most, and nothing arrives while the follower has it off");
+	p.leader.setWristLimit(4.5);  // as on the arms (0.8 unless set, which is under the vibration's own most)
+	cycles(&p.lem, &p.fem, 4);
+	const jt8 rest = leaderTorque.value;
+	const uint64_t rejected = p.leader.getLinkStats().rejected;
+	// what the leader's torques change by with this in the follower's report
+	auto play = [&](double v5, double v6, double v7, double axial, int n) {
+		rep.vib[0] = v5;
+		rep.vib[1] = v6;
+		rep.vib[2] = v7;
+		rep.vibAxial = axial;
+		cycles(&p.lem, &p.fem, n);
+		jt8 d = leaderTorque.value - rest;
+		return d;
+	};
+	auto quiet = [&]() {
+		rep.vib[0] = rep.vib[1] = rep.vib[2] = rep.vibAxial = 0.0;
+		cycles(&p.lem, &p.fem, 400);  // the guard's average dies away
+	};
+	auto only = [](const jt8& d, int a, int b) {
+		bool ok = true;
+		for (int i = 0; i < 8; ++i) ok = ok && (i == a || i == b || d[i] == 0.0);
+		return ok;
+	};
+	p.leader.setWristVibration(1.0, 1.0);
+	jt8 d = play(0.3, -0.6, 0.0, 0.0, 4);
+	check(d.norm() == 0.0, "vibration: the follower's is off: nothing played whatever its report holds");
+	rep.vibOn = 1.0;
+	p.leader.setWristVibration(0.0, 1.0);
+	d = play(0.3, -0.6, 0.0, 0.0, 4);
+	check(d.norm() == 0.0 && p.leader.wristVibrationArriving() && p.leader.getLinkStats().rejected == rejected,
+	      "vibration: sent, it arrives (no packet rejected); with the leader's gain at 0 nothing is played");
+	p.leader.setWristVibration(1.0, 1.0);
+	d = play(0.3, -0.6, 0.0, 0.0, 4);
+	printf("    0.3 and -0.6 Nm on the follower's J5 and J6: %+.4f and %+.4f Nm on the leader's J6 and J7\n", d[5], d[6]);
+	check(about(std::fabs(d[5]), 0.1, 2e-4) && about(std::fabs(d[6]), 0.2, 2e-4) && only(d, 5, 6),
+	      "vibration: gain 1: a third of it (the handle's lever) on the partner joints, and nowhere else");
+	const jt8 first = d;
+	d = play(-0.3, 0.6, 0.0, 0.0, 4);
+	check(about(d[5], -first[5], 2e-4) && about(d[6], -first[6], 2e-4), "vibration: turned round, it is played turned round");
+	// the twist's own mapping: handScale x -sign x (what the follower sends, which is minus its report)
+	{
+		rep.vib[0] = 0.3;
+		rep.vib[1] = 0.0;
+		const jt8 a = play(0.3, 0.0, 0.0, 0.0, 4);
+		const jt8 b = play(0.0, 0.3, 0.0, 0.0, 4);
+		check(only(a, 5, 5) && only(b, 6, 6), "vibration: the follower's J5 on J6, its J6 on J7");
+	}
+	d = play(0.0, 0.0, 0.0, 0.9, 4);
+	check(about(std::fabs(d[6]), 0.3, 2e-4) && only(d, 6, 6), "vibration: the part along the tool's axis on J7");
+	// setWristVibrationAxial(): which joints play that part
+	check(p.leader.getWristVibrationAxial(0) == 0.0 && p.leader.getWristVibrationAxial(1) == 1.0 && p.leader.getWristVibrationAxial(2) == 0.0,
+	      "vibration: unless set, the axial part is J7's alone");
+	p.leader.setWristVibrationAxial(0.0, 1.0, 1.0);
+	d = play(0.0, 0.0, 0.0, 0.9, 4);
+	check(about(std::fabs(d[6]), 0.3, 2e-4) && about(std::fabs(d[7]), 0.3, 2e-4) && only(d, 6, 7), "vibration: axial shares 0,1,1: the same on J7 and J8");
+	p.leader.setWristVibrationAxial(0.5, 0.0, 1.0);
+	d = play(0.0, 0.0, 0.0, 0.9, 4);
+	check(about(std::fabs(d[5]), 0.15, 2e-4) && d[6] == 0.0 && about(std::fabs(d[7]), 0.3, 2e-4), "vibration: 0.5,0,1: half of it on J6, none on J7, all on J8");
+	d = play(0.0, 0.0, 0.3, 0.9, 4);
+	{
+		const jt8 both = d;
+		d = play(0.0, 0.0, 0.3, 0.0, 4);
+		check(about(std::fabs(d[7]), 0.1, 2e-4) && only(d, 7, 7) && about(std::fabs(both[7] - d[7]), 0.3, 4e-4),
+		      "vibration: the follower's J7 on J8 as before, and the axial part beside it");
+	}
+	p.leader.setWristVibrationAxial(7.0, -1.0, 0.3);
+	check(p.leader.getWristVibrationAxial(0) == 1.0 && p.leader.getWristVibrationAxial(1) == 0.0 && p.leader.getWristVibrationAxial(2) == 0.3,
+	      "vibration: the shares are kept to 0..1");
+	p.leader.setWristVibrationAxial(0.0, 1.0, 0.0);
+	// setWristVibrationFriction(): J6 stands still in this pair
+	check(p.leader.getWristVibrationFriction() == 0.0, "J6 friction under the vibration: none unless set");
+	p.leader.setWristVibrationFriction(0.2);
+	d = play(0.3, -0.6, 0.0, 0.0, 30);
+	printf("    0.1 Nm asked of a J6 that stands still, 0.2 Nm of friction: %.4f Nm played\n", std::fabs(d[5]));
+	check(about(std::fabs(d[5]), 0.1 + 0.2 * std::tanh(1.0), 3e-4) && about(std::fabs(d[6]), 0.2, 2e-4) && only(d, 5, 6),
+	      "J6 friction: 0.2 Nm x tanh(asked / 0.1) more on J6, in the vibration's direction; J7 as it was");
+	{
+		const jt8 one = d;
+		d = play(-0.3, 0.6, 0.0, 0.0, 4);
+		check(about(d[5], -one[5], 3e-4), "J6 friction: turned round with the vibration");
+	}
+	d = play(3.0, 0.0, 0.0, 0.0, 4);
+	check(near(std::fabs(d[5]), 1.0), "J6 friction: inside the most (1 Nm)");
+	d = play(0.0, 0.0, 0.0, 0.0, 4);
+	check(d.norm() == 0.0, "J6 friction: nothing asked, nothing added");
+	check(LeaderWam8g::wristVibrationBoost(0.1, 0.2, 0.0) > 0.15 && LeaderWam8g::wristVibrationBoost(0.1, 0.2, 0.2) == 0.0 &&
+	      LeaderWam8g::wristVibrationBoost(0.1, 0.2, 1.0) == 0.0 &&
+	      about(LeaderWam8g::wristVibrationBoost(0.1, 0.2, 0.125), 0.5 * LeaderWam8g::wristVibrationBoost(0.1, 0.2, 0.0), 1e-9) &&
+	      about(LeaderWam8g::wristVibrationBoost(2.0, 0.2, 0.0), 0.2, 1e-6) && LeaderWam8g::wristVibrationBoost(0.01, 0.2, 0.0) < 0.021,
+	      "J6 friction: all of it while J6 stands still, none from 0.2 rad/s, small for a small vibration, never more than set");
+	p.leader.setWristVibrationFriction(9.0);
+	check(p.leader.getWristVibrationFriction() == LeaderWam8g::wristVibrationFrictionMost(), "J6 friction: kept to its range");
+	p.leader.setWristVibrationFriction(0.0);
+	d = play(0.3, 0.0, 0.0, 0.0, 4);
+	check(about(std::fabs(d[5]), 0.1, 2e-4), "J6 friction: off again, the vibration as asked");
+	quiet();
+	p.leader.setWristVibration(2.0, 1.0);
+	d = play(0.3, 0.0, 0.0, 0.0, 4);
+	check(about(std::fabs(d[5]), 0.2, 4e-4), "vibration: gain 2: twice");
+	d = play(30.0, 0.0, 0.0, 0.0, 4);
+	check(near(std::fabs(d[5]), 1.0), "vibration: held to the most on a joint (1 Nm)");
+	quiet();
+	p.leader.setWristVibration(1.0, 3.0);
+	d = play(30.0, 0.0, 0.0, 0.0, 4);
+	check(about(std::fabs(d[5]), 32767 * teleop_link::TAIL_UNIT / 3.0, 1e-6), "vibration: with a most of 3 Nm: a third of the tail's 8.19 Nm");
+	quiet();
+	p.leader.setWristLimit(LeaderWam8g::wristLimitLeast());
+	d = play(3.0, 0.0, 0.0, 0.0, 4);
+	check(near(std::fabs(d[5]), LeaderWam8g::wristLimitLeast()), "vibration: within the wrist's limit, whatever its own most");
+	{
+		int at = -1;  // the guard measures against what a joint can be given: here the limit, not the most
+		for (int i = 0; i < 400 && at < 0; ++i) {
+			play(6.0 * std::sin(2.0 * M_PI * 125.0 * 0.002 * i + 0.4), 0.0, 0.0, 0.0, 1);
+			if (p.leader.wristVibrationTripped()) at = i;
+		}
+		check(at > 50 && at < 150 && p.leader.getWristVibrationTrips() == 1, "guard: a tone that stays at a wrist limit under the most trips it too");
+	}
+	p.leader.setWristLimit(4.5);
+	quiet();
+	p.leader.setWristVibration(9.0, 0.0);
+	check(p.leader.getWristVibration() == LeaderWam8g::wristVibrationGainMost() && p.leader.getWristVibrationMost() == LeaderWam8g::wristVibrationMostLeast(),
+	      "vibration: the setter keeps the gain and the most to their ranges");
+
+	// the guard: a burst at the most is left alone, a tone that stays is switched off
+	p.leader.setWristVibration(1.0, 1.0);
+	bool burstOk = true;
+	for (int i = 0; i < 20; ++i) {  // 40 ms at the most: a hard hit at a high gain
+		d = play((i % 2) ? 30.0 : -30.0, 0.0, 0.0, 0.0, 1);
+		burstOk = burstOk && (i < 3 || near(std::fabs(d[5]), 1.0));
+	}
+	quiet();
+	check(burstOk && !p.leader.wristVibrationTripped() && p.leader.getWristVibrationTrips() == 1, "guard: 40 ms at the most: played, not tripped");
+	int trippedAt = -1;
+	for (int i = 0; i < 400 && trippedAt < 0; ++i) {  // a 125 Hz tone at twice the most, cut off at it
+		d = play(6.0 * std::sin(2.0 * M_PI * 125.0 * 0.002 * i + 0.4), 0.0, 0.0, 0.0, 1);
+		if (p.leader.wristVibrationTripped()) trippedAt = i;
+	}
+	printf("    a tone held at the most: switched off after %d ms\n", 2 * trippedAt);
+	check(trippedAt > 50 && trippedAt < 150 && p.leader.getWristVibrationTrips() == 2, "guard: a tone that stays at the most: off within 0.3 s, counted once more");
+	d = play(3.0, 0.0, 0.0, 0.0, 4);
+	check(d.norm() == 0.0, "guard: and it stays off");
+	quiet();
+	p.leader.setWristVibration(1.0, 1.0);
+	d = play(0.3, 0.0, 0.0, 0.0, 4);
+	check(about(std::fabs(d[5]), 0.1, 2e-4) && !p.leader.wristVibrationTripped(), "guard: set again, it plays again");
+
+	// like the pulse: nothing with the force channels off, nothing once the packets stop
+	rep.vib[0] = 0.3;
+	cycles(&p.lem, NULL, 2);
+	const double held = std::fabs(leaderTorque.value[5] - rest[5]);
+	cycles(&p.lem, NULL, 2);
+	check(about(held, 0.1, 2e-4) && leaderTorque.value[5] == rest[5], "vibration: held over two cycles without a packet, then dropped");
+	cycles(&p.lem, &p.fem, 4);
+	p.leader.setMode(teleop_law::NO_4C);
+	cycles(&p.lem, &p.fem, 700);
+	const jt8 off = leaderTorque.value;
+	rep.vib[0] = 0.0;
+	cycles(&p.lem, &p.fem, 4);
+	check((leaderTorque.value - off).norm() == 0.0, "vibration: 4C off: none");
+	rep.vibOn = 0.0;
+	cycles(&p.lem, &p.fem, 4);
+	check(!p.leader.wristVibrationArriving() && p.leader.getLinkStats().rejected == rejected, "vibration: switched off at the follower, the tail is gone and the link goes on");
+}
+
 void testWristFriction(int port) {
 	printf("follower wrist friction feedforward on ports %d/%d\n", port, port + 1);
 	QuietPair p(port, 0.0);
@@ -1294,6 +2550,15 @@ int main() {
 	testFtPair(25654);
 	testHandReflect(25674);
 	testWristFriction(25664);
+	testContactPulse(25684);
+	testHitThrough(25694);
+	testHitWrist(25704);
+	testWristDamper(25714);
+	testForceFast(25744);
+	testArmSupport(25754);
+	testFeedGuard(25734);
+	testVibrationSystem();
+	testVibration(25724);
 	testWristHold();
 	runPair(teleop_law::U4, false, 25554);
 	runPair(teleop_law::U6, true, 25564);

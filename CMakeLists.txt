@@ -114,6 +114,20 @@ add_executable(low_latency_tests test/test_low_latency.cpp)
 target_include_directories(low_latency_tests PRIVATE ${EIGEN3_INCLUDE_DIR} src/lib)
 target_link_libraries(low_latency_tests pthread)
 
+## --live-view without libbarrett or a robot: the recorder's tap and the UDP
+## sender (lib/live_view.h), over 127.0.0.1.
+add_executable(live_view_tests test/test_live_view.cpp)
+target_include_directories(live_view_tests PRIVATE src/lib)
+target_link_libraries(live_view_tests pthread)
+
+## follower --align-loop without libbarrett: the loops' phase and the link
+## delay it gives (lib/link_phase.h), the alignment (lib/loop_align.h) on a
+## simulated loop, the probe (lib/loop_probe.h). `link_phase_tests --live`
+## aligns a real loop thread on this computer; no robot.
+add_executable(link_phase_tests test/test_link_phase.cpp)
+target_include_directories(link_phase_tests PRIVATE ${EIGEN3_INCLUDE_DIR} src/lib)
+target_link_libraries(link_phase_tests pthread)
+
 add_executable(wam8g_teleop_tests test/test_wam8g_teleop.cpp)
 target_include_directories(wam8g_teleop_tests PRIVATE ${EIGEN3_INCLUDE_DIR} src/lib)
 
@@ -129,7 +143,31 @@ add_executable(wam8g_loopback_tests_legacy test/test_wam8g_loopback.cpp src/lib/
 link_arm_library(wam8g_loopback_tests_legacy "${BARRETT_FOLLOWER_PREFIX}")
 target_include_directories(wam8g_loopback_tests_legacy PRIVATE src/lib)
 
-## lib/clean_exit.h: shutdown on a signal or closed input.
+## follower --j7-stick: lib/joint_jog.h, and the follower with it against a
+## leader (on the follower's library).
+add_executable(j7_stick_tests test/test_j7_stick.cpp src/lib/udp_handler.cpp)
+link_arm_library(j7_stick_tests "${BARRETT_FOLLOWER_PREFIX}")
+target_include_directories(j7_stick_tests PRIVATE src/lib)
+
+## follower --wrist-friction-model: lib/wrist_friction_model.h, and the
+## follower with it led by a leader (on the follower's library).
+add_executable(wrist_friction_tests test/test_wrist_friction.cpp src/lib/udp_handler.cpp)
+link_arm_library(wrist_friction_tests "${BARRETT_FOLLOWER_PREFIX}")
+target_include_directories(wrist_friction_tests PRIVATE src/lib)
+
+## follower --ft-inertia: ft_core::ToolInertia, and FtTorques with it on the
+## follower's kinematics and a simulated sensor (on the follower's library).
+add_executable(tool_inertia_tests test/test_tool_inertia.cpp)
+link_arm_library(tool_inertia_tests "${BARRETT_FOLLOWER_PREFIX}")
+target_include_directories(tool_inertia_tests PRIVATE src/lib)
+
+## The follower's contact signals (lib/ft_core.h: the gripper's turning, the
+## contact onset) and the leader's contact transient (lib/contact_pulse.h):
+## the arithmetic alone, no arm library. With arguments it replays a recording.
+add_executable(contact_pulse_tests test/test_contact_pulse.cpp)
+target_include_directories(contact_pulse_tests PRIVATE src/lib)
+
+## lib/clean_exit.h: the arm programs' end on a signal or closed input.
 add_executable(clean_exit_tests test/test_clean_exit.cpp)
 target_include_directories(clean_exit_tests PRIVATE src/lib)
 target_link_libraries(clean_exit_tests pthread)

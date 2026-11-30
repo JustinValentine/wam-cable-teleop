@@ -9,6 +9,7 @@
  * Build: catkin target cable_model_tests, or
  *   g++ -std=c++11 -I/usr/include/eigen3 -Isrc/lib test/test_cable_drive_model.cpp */
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <fstream>
@@ -127,7 +128,132 @@ static void dissipates(const char* name, const cable_model::Params& p) {
 	CHECK(work > 0.0, "%s: the friction elements returned %g J", name, -work);
 }
 
+// The friction share by a joint's speed (--ff-friction-rest).
+static void speedShares() {
+	using cable_model::speedShare;
+	const double v1 = cable_model::REST_SPEED, v2 = cable_model::MOVING_SPEED;
+	CHECK(speedShare(0.0, -1.0, 0.8) == 0.8 && speedShare(1.0, -1.0, 0.8) == 0.8, "not set: the share in motion at every speed%s", "");
+	CHECK(speedShare(0.0, 0.8, 0.8) == 0.8 && speedShare(0.0, 0.9, 0.8) == 0.8, "a share at rest that is not below the one in motion: none%s", "");
+	CHECK(speedShare(0.0, 0.4, 0.8) == 0.4 && speedShare(v1, 0.4, 0.8) == 0.4 && speedShare(0.008, 0.4, 0.8) == 0.4,
+			"at rest and up to %g rad/s (velocity noise is under 0.009): the share at rest", v1);
+	CHECK(speedShare(v2, 0.4, 0.8) == 0.8 && speedShare(1.0, 0.4, 0.8) == 0.8, "from %g rad/s: the share in motion", v2);
+	CHECK(std::fabs(speedShare(0.5 * (v1 + v2), 0.4, 0.8) - 0.6) < 1e-12, "halfway between the two speeds: halfway between the shares%s", "");
+	double last = 0.4, steepest = 0.0;
+	bool rising = true;
+	for (int i = 0; i <= 1000; ++i) {
+		const double s = speedShare(1e-4 * i, 0.4, 0.8);
+		rising = rising && s >= last - 1e-15;
+		steepest = std::max(steepest, (s - last) / 1e-4);
+		last = s;
+	}
+	CHECK(rising && steepest < 1.5 * (0.8 - 0.4) / (v2 - v1) + 1e-9, "rising all the way, at most 1.5 times the mean slope (%g per rad/s)", steepest);
+	CHECK(speedShare(0.0, 0.0, 0.8) == 0.0, "a share of 0 at rest is allowed%s", "");
+	printf("friction share by speed: %.2f at rest, %.2f at %.0f mrad/s, %.2f from %.0f mrad/s\n", speedShare(0.0, 0.4, 0.8),
+			speedShare(0.05, 0.4, 0.8), 50.0, speedShare(v2, 0.4, 0.8), 1e3 * v2);
+}
+
+// The friction share in contact (--ff-friction-contact) and the level it follows.
+static void contactShares() {
+	using cable_model::contactShare;
+	CHECK(contactShare(0.7, 1.0, 1.0) == 0.7 && contactShare(0.7, 1.0, -1.0) == 0.7 && contactShare(0.7, 1.0, 1.5) == 0.7 &&
+	      contactShare(0.7, 1.0, std::nan("")) == 0.7, "not set (1, or not a share): the share as in free motion, whatever the level%s", "");
+	CHECK(contactShare(0.7, 0.0, 0.2) == 0.7, "free motion: the share untouched%s", "");
+	CHECK(std::fabs(contactShare(0.7, 1.0, 0.2) - 0.14) < 1e-15 && contactShare(0.7, 1.0, 0.0) == 0.0, "full contact: that part of it, or none%s", "");
+	CHECK(std::fabs(contactShare(0.7, 0.5, 0.0) - 0.35) < 1e-15, "half the level: halfway%s", "");
+	CHECK(contactShare(0.7, 3.0, 0.0) == 0.0 && contactShare(0.7, -2.0, 0.0) == 0.7 && contactShare(0.7, std::nan(""), 0.0) == 0.7,
+			"a level beyond 0 to 1, or not a number, is held to it%s", "");
+	double last = 0.7;
+	bool falling = true;
+	for (int i = 0; i <= 100; ++i) {
+		const double s = contactShare(0.7, 0.01 * i, 0.25);
+		falling = falling && s <= last + 1e-15 && s >= 0.7 * 0.25 - 1e-15;
+		last = s;
+	}
+	CHECK(falling, "never above the free-motion share, never below the part kept%s", "");
+
+	cable_model::ContactFade fade;
+	const double T = 0.002;
+	CHECK(fade.level == 0.0 && fade.step(0.0, T) == 0.0, "the level starts at 0 and stays there in free motion%s", "");
+	const double first = fade.step(1.0, T);
+	CHECK(std::fabs(first - T / cable_model::CONTACT_FADE_TIME) < 1e-15, "a level that jumps to 1 comes in at %g per cycle", first);
+	int n = 1;
+	while (fade.level < 1.0 && n < 1000) {
+		fade.step(1.0, T);
+		++n;
+	}
+	CHECK(n == 50 && fade.level == 1.0, "and is all in after %g s, exactly", n * T);
+	fade.step(0.99, T);
+	CHECK(fade.level == 0.99, "a level that moves slower than that is followed as it is%s", "");
+	fade.step(0.0, T);  // the link drops
+	CHECK(std::fabs(fade.level - 0.97) < 1e-12, "a level that drops to 0 (the link lost) goes out as slowly%s", "");
+	fade.step(std::nan(""), T);
+	CHECK(std::fabs(fade.level - 0.95) < 1e-12, "not a number counts as 0%s", "");
+	// the feedforward torque this leaves on a joint whose friction elements all slip (J2, 2.4 N m) never steps
+	cable_model::ContactFade f2;
+	double worst = 0.0, torque = 0.7 * 2.4;
+	for (int i = 0; i < 400; ++i) {
+		const double wanted = (i / 60) % 2 ? 1.0 : 0.0;  // the level switched on and off every 0.12 s
+		const double now = contactShare(0.7, f2.step(wanted, T), 0.0) * 2.4;
+		worst = std::max(worst, std::fabs(now - torque));
+		torque = now;
+	}
+	CHECK(worst < 0.7 * 2.4 * T / cable_model::CONTACT_FADE_TIME + 1e-12, "on a joint with 2.4 N m of friction the feedforward moves %.3f N m a cycle at most", worst);
+	printf("friction share in contact: 0.70 free, %.2f at level 0.5 and %.2f in full contact with 0.25 kept\n", contactShare(0.7, 0.5, 0.25),
+			contactShare(0.7, 1.0, 0.25));
+}
+
+/* The feedforward's elements (hysteresisFeedforward): the same as the
+ * estimate's while the arm moves; relaxed on a still joint; stretched again by
+ * the next motion. */
+static void relaxes(const char* name, const cable_model::Params& p) {
+	cable_model::Model m(p);
+	cable_model::Vec4 q = cable_model::Vec4::Zero(), zero = cable_model::Vec4::Zero();
+	const double dt = 0.002;
+	m.update(q, zero, zero);
+	for (int n = 0; n < 500; ++n) {  // 0.3 rad of J1 and J3 in 1 s, J2 the other way
+		q[0] += 0.3 * dt; q[1] -= 0.1 * dt; q[2] += 0.3 * dt; q[3] += 0.2 * dt;
+		m.update(q, zero, zero);
+	}
+	double same = 0.0, size = 0.0;
+	for (int j = 0; j < 4; ++j) {
+		same = std::max(same, std::fabs(m.hysteresis()[j] - m.hysteresisFeedforward()[j]));
+		size = std::max(size, std::fabs(m.hysteresis()[j]));
+	}
+	CHECK(same == 0.0 && size > 0.3, "%s: while moving the feedforward's elements are the estimate's (%.3f Nm apart, %.2f Nm)", name, same, size);
+	const cable_model::Vec4 h = m.hysteresis();
+	const bool still[4] = {true, true, true, true};
+	const double keep = std::exp(-dt / cable_model::RELAX_TIME);
+	for (int n = 0; n < 1000; ++n) {  // 2 s still
+		m.update(q, zero, zero);
+		m.relaxFeedforward(still, keep);
+	}
+	double left = 0.0, moved = 0.0;
+	for (int j = 0; j < 4; ++j) {
+		left = std::max(left, std::fabs(m.hysteresisFeedforward()[j]) / std::max(std::fabs(h[j]), 1e-9));
+		moved = std::max(moved, std::fabs(m.hysteresis()[j] - h[j]));
+	}
+	CHECK(left < 0.02 && moved == 0.0, "%s: 2 s still: the feedforward's friction down to %.3f of it, the estimate's unchanged", name, left);
+	for (int n = 0; n < 500; ++n) {  // on the same way, 20 mrad in 1 s
+		q[0] += 0.02 * dt; q[1] -= 0.0067 * dt; q[2] += 0.02 * dt; q[3] += 0.0133 * dt;
+		m.update(q, zero, zero);
+	}
+	double back = 0.0;
+	for (int j = 0; j < 4; ++j) back = std::max(back, std::fabs(m.hysteresis()[j] - m.hysteresisFeedforward()[j]) / std::max(std::fabs(h[j]), 1e-9));
+	CHECK(back < 0.05, "%s: 20 mrad on, slowly: the feedforward's friction back within %.3f of the estimate's", name, back);
+	const bool onlyJ4[4] = {false, false, false, true};
+	const cable_model::Vec4 f0 = m.hysteresisFeedforward();
+	for (int n = 0; n < 1000; ++n) {
+		m.update(q, zero, zero);
+		m.relaxFeedforward(onlyJ4, keep);
+	}
+	CHECK(m.hysteresisFeedforward()[0] == f0[0] && m.hysteresisFeedforward()[1] == f0[1] && m.hysteresisFeedforward()[2] == f0[2] &&
+	      std::fabs(m.hysteresisFeedforward()[3]) < 0.02 * std::fabs(f0[3]) + 1e-9,
+	      "%s: only J4 still: only J4's relax", name);
+}
+
 int main() {
+	speedShares();
+	contactShares();
 	const cable_model::Params pl = cable_params_wam8g::params();
 	const cable_model::Params pf = cable_params_zeus_hand::params();
 	const cable_model::Params ps = cable_params_slax_20261112::params();  // what follower --model cable loads
@@ -140,6 +266,8 @@ int main() {
 	dissipates("leader", pl);
 	dissipates("follower", pf);
 	dissipates("slax", ps);
+	relaxes("leader", pl);
+	relaxes("slax", ps);
 	printf(failures ? "%d FAILED\n" : "all passed\n", failures);
 	return failures ? 1 : 0;
 }

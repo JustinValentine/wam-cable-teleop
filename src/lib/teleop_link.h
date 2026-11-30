@@ -47,6 +47,44 @@ const uint32_t MAGIC = 0x324B4C54;  // "TLK2" (TLK1 had no flags: both programs 
 const uint32_t FLAG_LINKED = 1u;          // the sender is linked (its external torques are meant)
 const uint32_t FLAG_MEASURED_ARM = 2u;    // its J1-J4 external torques are from a force/torque sensor
 const uint32_t FLAG_MEASURED_WRIST = 4u;  // its wrist slots hold external torques, from that sensor
+/* Bits 8-15: how far the follower's fast chain is in this cycle, 0..255 for 0..1
+ * (ft_core::HitGate; follower --hit-through). The leader leaves its force
+ * channel's notch out by the same share. 0 from a program without it. */
+const uint32_t HIT_SHIFT = 8u;
+const uint32_t HIT_MASK = 255u << HIT_SHIFT;
+inline uint32_t packHit(double share) {
+	const double s = share < 0.0 ? 0.0 : (share > 1.0 ? 1.0 : share);
+	return static_cast<uint32_t>(255.0 * s + 0.5) << HIT_SHIFT;
+}
+inline double unpackHit(uint32_t flags) { return ((flags & HIT_MASK) >> HIT_SHIFT) / 255.0; }
+/* Bits 16-23: the same for the wrist's slots (follower --hit-wrist): the leader
+ * gives its wrist the hit's twist by this share (lib/leader_wam8g.h). */
+const uint32_t HIT_WRIST_SHIFT = 16u;
+const uint32_t HIT_WRIST_MASK = 255u << HIT_WRIST_SHIFT;
+inline uint32_t packHitWrist(double share) {
+	const double s = share < 0.0 ? 0.0 : (share > 1.0 ? 1.0 : share);
+	return static_cast<uint32_t>(255.0 * s + 0.5) << HIT_WRIST_SHIFT;
+}
+inline double unpackHitWrist(uint32_t flags) { return ((flags & HIT_WRIST_MASK) >> HIT_WRIST_SHIFT) / 255.0; }
+/* Bit 3, and with it a tail of TAIL_BYTES after the three vectors: the
+ * follower's vibration for the leader's wrist (ft_core::Vibration; follower
+ * --vibration). Four numbers of 16 bits, TAIL_UNIT Nm a count: on its J5, J6
+ * and J7, and the part along the tool's axis. The tail is sent only while the
+ * follower has the vibration switched on, so without it a packet is byte for
+ * byte what it was. A program built before the tail takes a packet with one
+ * for a stranger's and drops it: both programs must be this build before the
+ * follower sends it. */
+const uint32_t FLAG_VIBRATION = 8u;
+const size_t TAIL_BYTES = 8;
+const double TAIL_UNIT = 0.00025;  // Nm: +-8.19 Nm
+inline int16_t packTail(double nm) {
+	const double c = nm / TAIL_UNIT;
+	if (!(c == c)) {
+		return 0;
+	}
+	return static_cast<int16_t>(c > 32767.0 ? 32767.0 : (c < -32767.0 ? -32767.0 : (c < 0.0 ? c - 0.5 : c + 0.5)));
+}
+inline double unpackTail(int16_t count) { return count * TAIL_UNIT; }
 
 /* Seconds on CLOCK_MONOTONIC: the same clock in every program (and container)
  * on one computer. */
@@ -65,7 +103,8 @@ struct Header {
 	uint32_t mode;        // teleop_law::Mode
 	uint32_t modeEpoch;   // +1 at every mode change; the larger one wins
 	uint32_t flags;       // FLAG_*
-	uint32_t reserved;
+	uint32_t reserved;    // the follower's contact level times 1000 and, above its 10 bits, its contact onsets
+	                      // (lib/contact_pulse.h; Received::aux); 0 from a program without them
 };
 #pragma pack(pop)
 
@@ -81,7 +120,10 @@ public:
 		uint64_t sequence;  // 0 from a legacy sender
 		uint32_t mode, modeEpoch;
 		uint32_t flags;     // FLAG_* (0 from a legacy sender)
+		uint32_t aux;       // the header's spare word (0 from a legacy sender, or a program that sends none)
 		bool timed;         // sampleTime is on this computer's clock
+		bool hasTail;       // the packet had a tail (FLAG_VIBRATION)
+		double tail[4];     // ... its four numbers, Nm (0 without one)
 	};
 
 	/* Counters, for the log and the summary at exit. */
@@ -120,7 +162,10 @@ public:
 		latestRx.sequence = 0;
 		latestRx.mode = latestRx.modeEpoch = 0;
 		latestRx.flags = 0;
+		latestRx.aux = 0;
 		latestRx.timed = false;
+		latestRx.hasTail = false;
+		latestRx.tail[0] = latestRx.tail[1] = latestRx.tail[2] = latestRx.tail[3] = 0.0;
 	}
 
 	~Link() {
@@ -129,11 +174,15 @@ public:
 	}
 
 	/* One packet: this cycle's joints. Never blocks. False if the kernel did
-	 * not take it (counted). */
+	 * not take it (counted). tail: four numbers, Nm, to send after the vectors
+	 * with FLAG_VIBRATION set (NULL: none, and the flag is cleared; never to a
+	 * legacy peer). */
 	bool send(const vec& jp, const vec& jv, const vec& extTorque, double sampleTime, uint32_t mode,
-	          uint32_t modeEpoch, uint32_t flags = 0) {
-		unsigned char buffer[sizeof(Header) + 3 * DOF * sizeof(double)];
+	          uint32_t modeEpoch, uint32_t flags = 0, uint32_t aux = 0, const double* tail = NULL) {
+		unsigned char buffer[sizeof(Header) + 3 * DOF * sizeof(double) + TAIL_BYTES];
 		size_t offset = 0;
+		const bool withTail = tail != NULL && !peerLegacy;
+		flags = withTail ? (flags | FLAG_VIBRATION) : (flags & ~FLAG_VIBRATION);
 		if (!peerLegacy) {
 			Header h;
 			h.magic = MAGIC;
@@ -143,14 +192,22 @@ public:
 			h.mode = mode;
 			h.modeEpoch = modeEpoch;
 			h.flags = flags;
-			h.reserved = 0;
+			h.reserved = aux;
 			std::memcpy(buffer, &h, sizeof(h));
 			offset = sizeof(h);
 		}
 		std::memcpy(buffer + offset, jp.data(), DOF * sizeof(double));
 		std::memcpy(buffer + offset + DOF * sizeof(double), jv.data(), DOF * sizeof(double));
 		std::memcpy(buffer + offset + 2 * DOF * sizeof(double), extTorque.data(), DOF * sizeof(double));
-		const size_t length = offset + 3 * DOF * sizeof(double);
+		size_t length = offset + 3 * DOF * sizeof(double);
+		if (withTail) {
+			int16_t counts[4];
+			for (int k = 0; k < 4; ++k) {
+				counts[k] = packTail(tail[k]);
+			}
+			std::memcpy(buffer + length, counts, TAIL_BYTES);
+			length += TAIL_BYTES;
+		}
 		const ssize_t n = sendto(sendFd, buffer, length, MSG_DONTWAIT,
 		                         reinterpret_cast<const struct sockaddr*>(&remote), sizeof(remote));
 		if (n != static_cast<ssize_t>(length)) {
@@ -164,7 +221,7 @@ public:
 	/* Reads every packet that has arrived and keeps the newest. True when at
 	 * least one valid packet arrived since the last call. Never blocks. */
 	bool poll(double timeNow) {
-		unsigned char buffer[sizeof(Header) + 3 * DOF * sizeof(double) + 8];
+		unsigned char buffer[sizeof(Header) + 3 * DOF * sizeof(double) + TAIL_BYTES + 8];
 		bool arrived = false;
 		for (int i = 0; i < MAX_PER_POLL; ++i) {
 			const ssize_t n = recv(recvFd, buffer, sizeof(buffer), MSG_DONTWAIT);
@@ -174,12 +231,24 @@ public:
 			const size_t vectors = 3 * DOF * sizeof(double);
 			size_t offset;
 			Received rx;
-			if (static_cast<size_t>(n) == sizeof(Header) + vectors) {
+			rx.hasTail = false;
+			rx.tail[0] = rx.tail[1] = rx.tail[2] = rx.tail[3] = 0.0;
+			const bool tailed = static_cast<size_t>(n) == sizeof(Header) + vectors + TAIL_BYTES;
+			if (static_cast<size_t>(n) == sizeof(Header) + vectors || tailed) {
 				Header h;
 				std::memcpy(&h, buffer, sizeof(h));
-				if (h.magic != MAGIC || h.dof != DOF) {
+				// a tail and its flag come together or not at all
+				if (h.magic != MAGIC || h.dof != DOF || tailed != ((h.flags & FLAG_VIBRATION) != 0)) {
 					++stats.rejected;
 					continue;
+				}
+				if (tailed) {
+					int16_t counts[4];
+					std::memcpy(counts, buffer + sizeof(Header) + vectors, TAIL_BYTES);
+					for (int k = 0; k < 4; ++k) {
+						rx.tail[k] = unpackTail(counts[k]);
+					}
+					rx.hasTail = true;
 				}
 				offset = sizeof(Header);
 				rx.sequence = h.sequence;
@@ -187,6 +256,7 @@ public:
 				rx.mode = h.mode;
 				rx.modeEpoch = h.modeEpoch;
 				rx.flags = h.flags;
+				rx.aux = h.reserved;
 				rx.timed = sameClock;
 				peerLegacy = false;
 			} else if (static_cast<size_t>(n) == vectors) {  // a udp_handler.h sender
@@ -196,6 +266,7 @@ public:
 				rx.mode = 0;
 				rx.modeEpoch = 0;
 				rx.flags = 0;
+				rx.aux = 0;
 				rx.timed = false;
 				peerLegacy = true;
 			} else {

@@ -132,11 +132,88 @@ The leader sends its `ext` for J1-J4 to the follower.
 * With `--ft all` the packet's three wrist slots carry `-tau_ft` for J5-J7.
   The leader applies them to its wrist (`lib/leader_wam8g.h`):
 
-      tau_wrist = -g_w * deadzone(lowpass_15Hz(sign * ext_wrist), 0.03 N m),  at most 0.8 N m
+      tau_wrist = -g_w * deadzone(lowpass_15Hz(sign * ext_wrist), 0.03 N m),  within --wrist-limit
 
   with the position map's signs. `g_w` is `--wrist-force` or the key `w`.
+  `--wrist-limit` (0.8 N m unless set) bounds the wrist's force channel, the
+  hit's twist and the contact transient together. A damper on each wrist
+  joint above 5 Hz (`--wrist-damping`) keeps the channel from feeding back the
+  gripper's own inertia late.
 
 The follower itself still uses the leader's model-based `ext` in its own `u`.
+
+### Contacts
+
+The follower marks contacts from the sensor (`ft_core::ContactSignals`:
+`--contact-onset`, `--contact-onset-fast`, `--contact-grow`) and sends a
+contact level, 0 in free motion to 1 in a firm contact. Each option below is
+off unless set; `workspace/wam_settings.sh` has the values in use.
+
+* **Stiffer in contact** (`--contact-gain f` on both arms, key `k`): kp and kd
+  of J1-J4 times up to `f` with the contact level (`lib/contact_gains.h`).
+  Raised on both arms alike the force scale stays and the stiffness goes with
+  the factor. `--contact-gain-kd` gives kd its own factor: with both doubled
+  the two arms hum at 50-57 Hz in a firm contact, and kd x1.2 avoids that.
+  `--contact-gain-wrist` raises kp alone of the wrists.
+* **Contact transient** (`leader_wam8g --contact-pulse`, key `o`): at each
+  marked contact J6-J8 play a short decaying burst sized by the approach
+  speed (`lib/contact_pulse.h`), at least `--contact-pulse-least`.
+* **A hit let through** (`follower --hit-through`, key `h`). The sensor's
+  limits (60 N, 2000 N/s) and the leader's 35 Hz notch suit a held contact but
+  delay a hit: a tap is 68 N within one or two cycles and over in 6 to 8 ms.
+  At a marked contact a gate opens for `--hit-window` ms and the follower
+  adds a copy of the wrench with wide limits, while the leader leaves its
+  notch out. `--hit-wrist` does the same for the wrist's twist,
+  `--ft-accel-hold` stops the accelerometer's clipped readings from entering
+  the inertia term, and `--hit-inertia` adds the gripper's own stop.
+* **Vibration** (`follower --vibration`, `leader_wam8g --wrist-vibration g`,
+  keys `v` and `V`). The sensor's raw force above 80 Hz, behind a gate, is
+  played on the leader's J6-J8, so a contact's first instants and a slide are
+  felt. g = 1 is the handle's lever. The leader switches it off by itself if
+  its output sustains itself. `--wrist-vibration-axial` shares the part along
+  the gripper's axis between J6, J7 and J8.
+
+### The feed guard
+
+Both force channels answer late. Against something rigid or ringing in the
+gripper a channel is a stiff spring that answers late and can feed a swing
+(a held pipe ran the leader's J7 to 7.7 rad/s rms at 11.7 Hz).
+`lib/feed_guard.h` measures, joint by joint, the energy the channel's
+alternating torque puts into the joint's alternating motion, apart for each
+direction of motion:
+
+1. Damping (`--feed-damping arm,wrist`, key `G`): after three fed half swings
+   the joint is damped by 1.5 times the negative damping the channel shows, up
+   to what its velocity loop takes. The force is not touched.
+2. If the swing still grows (`--feed-guard arm,wrist`): the channel's part
+   faster than 0.3 Hz is held back on that joint for a while and then comes
+   back. A steady push or a carried load is never held back.
+
+`--feed-damping-floor` (key `D`) damps J7 from the first touch while in
+contact, before any swing shows; `--feed-damping-most` bounds each wrist
+joint's damping below where its own loop would ring.
+
+### The operator's arm carried
+
+The operator's forearm is strapped along the leader's forearm link.
+`leader_wam8g --arm-support n` (key `s`) puts n newtons upward on a point of
+the operator's forearm, as torques on J2-J4 (`lib/arm_support.h`). With the
+shoulder still, one such force carries the arm's weight at both the elbow
+and the shoulder in every pose: 20 to 30 N about 0.16 m from the elbow.
+`--arm-support-elbow` says how far past the WAM's elbow the operator's elbow
+sits along the forearm link. The force is kept out of the external-torque
+estimate, so it is not sent to the follower as a push. It comes in at 10 N/s
+while linked and fades above 0.3 m/s of rise. It does not turn itself off:
+with no arm on it, it lifts the arm, so switch it off before taking the arm
+out. `--arm-support-button 1` puts it on the navigation controller's circle:
+a tap turns it on and adds to it, holding it turns it off.
+
+### The follower's J7 on the stick
+
+`follower --j7-stick v` gives the follower's J7 to the navigation controller's
+stick (v rad/s at full stick; the gripper then opens and closes on the
+triggers). `--j7-wrist s` adds the leader's J8 on top of it, low-passed, for a
+fine turn.
 
 ### Wrist load scaling
 
@@ -230,14 +307,18 @@ sensor's origin calibrated first.
 
 ## 7. Typical options
 
+A plain start, without the contact options:
+
     leader_wam8g --law u4 --force-gain 0.4 --force-notch 35 --wrist --j6-friction 0.20 \
                  --model cable --ff-friction 0.2 --ki-scale 0 --reference age
     follower     --sync wam8g --law u4 --force-gain 0.4 --force-notch 35 \
                  --ft all --ft-tool config/follower-slax-skid-ft/ft_tool.conf \
                  --ki-scale 0 --reference age --model cable --ff-friction 0.4 --ff-inertia 0.25
 
-`workspace/wam_settings.sh` holds these and `workspace/wam` starts both
-programs. `leader_wam8g --help` and `follower --help` list every option.
+`workspace/wam_settings.sh` holds the full set in use (force gains 0.8 and
+0.7 with `--estimator matched` and the options of section 5) and
+`workspace/wam` starts both programs. `leader_wam8g --help` and
+`follower --help` list every option.
 
 ## 8. What comes from libbarrett
 

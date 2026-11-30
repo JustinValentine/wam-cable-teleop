@@ -23,6 +23,8 @@
 //   9. Restarts that do not work.
 //  10. A gripper slower than the stick, a loop held up, a gripper that looks
 //      healthy and does not do as asked.
+//  11. The triggers as the controls (triggerJoy()): L2 closes, L1 opens,
+//      cross and circle work with either.
 // Throughout: no position request ever goes to a gripper that is not
 // activated, ready and free of faults (the library's setWidth() sets the
 // activation bit, so such a request would start an activation).
@@ -1041,6 +1043,353 @@ void testOddOnes() {
 
 }  // namespace
 
+// The node with `triggers`: what the buttons make of the core's Joy.
+void press(Rig* r, bool l2, bool l1, bool cross, bool circle) {
+	r->joy.open = cross;
+	r->joy.restart = circle;
+	triggerJoy(l2, l1, &r->joy);
+}
+
+void testTriggers() {
+	std::printf("11. The triggers\n");
+	Params p = activating();
+	p.triggers = true;
+	Rig r(p);
+	r.start();
+	check(r.heard("L2 closes, L1 opens"), "the pane names the triggers' controls");
+
+	press(&r, true, false, false, false);
+	r.run(0.5);
+	double w0 = r.g.width;
+	r.run(1.0);
+	double speed = w0 - r.g.width;
+	check(speed > 48.0 && speed < 52.0, strf("L2 held: closes at %.1f mm/s (50 set), the speed of a full stick", speed));
+
+	press(&r, false, false, false, false);
+	r.run(0.3);
+	const double held = r.g.width;
+	const size_t actionsThen = r.actions.size();
+	r.run(1.0);
+	check(r.g.width == held && r.actions.size() == actionsThen, "both let go: the opening stays, nothing more is sent");
+
+	press(&r, false, true, false, false);
+	r.run(0.3);
+	w0 = r.g.width;
+	r.run(0.5);
+	speed = (r.g.width - w0) / 0.5;
+	check(speed > 48.0 && speed < 52.0, strf("L1 held: opens at %.1f mm/s", speed));
+
+	press(&r, true, true, false, false);
+	r.run(0.3);
+	w0 = r.g.width;
+	r.run(1.0);
+	check(r.g.width == w0, "both held: nothing moves");
+
+	press(&r, true, false, false, false);
+	r.run(1.0);
+	press(&r, false, false, false, false);
+	r.run(0.5);
+	w0 = r.g.width;
+	int moves = r.g.moves;
+	size_t saidThen = r.said.size();
+	press(&r, false, false, true, false);
+	r.run(0.5);
+	check(r.g.width == w0 && r.g.moves == moves, "cross without a trigger: nothing");
+	press(&r, false, true, true, false);
+	r.run(0.1);
+	press(&r, false, false, false, false);
+	r.run(2.0);
+	check(r.g.width == STROKE && r.g.moves == moves + 1 && r.heardTimes("opening fully", saidThen) == 1,
+			"L1 + cross, a short press: fully open with one request");
+
+	press(&r, true, false, false, false);
+	r.run(1.0);
+	press(&r, false, false, false, false);
+	r.run(0.5);
+	w0 = r.g.width;
+	moves = r.g.moves;
+	const unsigned restarts = r.core.restartsFinished();
+	press(&r, false, false, false, true);
+	r.run(1.5);
+	check(r.core.restartsFinished() == restarts && r.g.width == w0, "circle without a trigger, held 1.5 s: nothing");
+	press(&r, true, false, false, true);
+	r.run(0.5);
+	check(r.g.width == w0 && r.g.moves == moves, "L2 + circle, half a second: nothing moves and nothing restarts yet");
+	r.run(8.0);
+	check(r.core.restartsFinished() == restarts + 1 && r.core.lastRestartWorked() && r.ready(),
+			"... held on: one restart, and the gripper is ready again");
+	press(&r, false, false, false, false);
+	r.run(0.2);
+}
+
+bool near(double a, double b, double tolerance = 1e-6) { return std::fabs(a - b) < tolerance; }
+
+// The arrows up and down as the node passes them on.
+void arrow(Rig* r, bool up, bool down, double seconds) {
+	r->joy.faster = up;
+	r->joy.slower = down;
+	r->run(seconds);
+	r->joy.faster = r->joy.slower = false;
+	r->run(0.1);
+}
+
+void testSpeedButtons() {
+	std::printf("12. The speed buttons\n");
+	Params p = activating();
+	p.triggers = true;
+	p.deviceSpeed = 1.0;
+	p.speedMin = 12.5;
+	p.speedMax = 100.0;
+	Rig r(p);
+	r.start();
+	check(near(r.core.speedNow(), 50.0) && near(r.core.leadNow(), 5.0), "at the start: the set speed and lead");
+
+	size_t from = r.said.size();
+	arrow(&r, true, false, 0.1);
+	check(near(r.core.speedNow(), 70.71, 0.01) && r.heardTimes("speed 71 mm/s", from) == 1, "arrow up, a short press: one step, 71 mm/s, said once");
+	press(&r, true, false, false, false);
+	r.run(0.3);
+	double w0 = r.g.width;
+	r.run(0.5);
+	double speed = (w0 - r.g.width) / 0.5;
+	check(speed > 66.0 && speed < 75.0, strf("L2 held: closes at %.1f mm/s", speed));
+	r.run(0.5);  // further closed, for room to open
+	press(&r, false, false, false, false);
+	r.run(0.3);
+
+	from = r.said.size();
+	arrow(&r, true, false, 0.1);
+	check(near(r.core.speedNow(), 100.0) && r.heard("the fastest", from), "up again: 100 mm/s, the fastest");
+	check(near(r.core.leadNow(), 10.0), "the lead went with it: 10 mm");
+	press(&r, false, true, false, false);
+	r.run(0.3);
+	w0 = r.g.width;
+	r.run(0.5);
+	speed = (r.g.width - w0) / 0.5;
+	check(speed > 94.0 && speed < 106.0, strf("L1 held: opens at %.1f mm/s", speed));
+	press(&r, false, false, false, false);
+	r.run(0.3);
+	from = r.said.size();
+	arrow(&r, true, false, 0.1);
+	check(near(r.core.speedNow(), 100.0) && r.heardTimes("the fastest", from) == 1, "up at the top: it stays, and says so once");
+	arrow(&r, true, true, 1.0);
+	check(near(r.core.speedNow(), 100.0), "both arrows: nothing");
+
+	from = r.said.size();
+	arrow(&r, false, true, 0.1);
+	arrow(&r, false, true, 0.1);
+	check(near(r.core.speedNow(), 50.0), "down twice: the starting speed again, exactly");
+	arrow(&r, false, true, 2.0);
+	check(near(r.core.speedNow(), 12.5) && r.heard("the slowest", from), "down held 2 s: step after step to 12.5 mm/s, the slowest");
+	check(near(r.core.leadNow(), 1.25), "its lead: 1.25 mm");
+	press(&r, true, false, false, false);
+	r.run(0.5);
+	w0 = r.g.width;
+	r.run(2.0);
+	speed = (w0 - r.g.width) / 2.0;
+	check(speed > 11.0 && speed < 14.0, strf("L2 held: closes at %.1f mm/s", speed));
+	press(&r, false, false, false, false);
+	const double atRelease = r.g.width;
+	r.run(1.0);
+	check(atRelease - r.g.width < 1.25 + 2.0 * STROKE / 255.0, strf("let go: it runs on %.2f mm, within the small lead", atRelease - r.g.width));
+
+	// The controller goes away with the arrow up pressed in its last message:
+	// that press counts, and nothing after it.
+	r.joy.faster = true;
+	r.run(0.05);
+	r.controller = false;
+	r.run(1.0);
+	const double left = r.core.speedNow();
+	r.run(3.0);
+	check(left > 12.5 && left < 25.1 && r.core.speedNow() == left,
+			strf("the controller gone with an arrow held: %.1f mm/s from the press, and no more steps after it", left));
+	r.joy.faster = false;
+	r.controller = true;
+	r.run(0.2);
+	check(r.core.speedNow() == left, "the controller back, no arrow: the speed as it was left");
+
+	Rig plain((activating()));
+	plain.start();
+	from = plain.said.size();
+	arrow(&plain, true, false, 1.0);
+	check(near(plain.core.speedNow(), 50.0) && !plain.heard("speed", from), "without speedMin and speedMax the arrows do nothing");
+}
+
+// Steps for `seconds`, counting those that end with the gripper at its
+// request (it arrived, and stands), and the least the request was ahead of it.
+struct Run {
+	int steps = 0, arrived = 0;
+	double least = 1e9;  // mm
+	double travelled = 0.0;
+};
+Run watch(Rig* r, double seconds) {
+	Run w;
+	const double from = r->g.width;
+	const double end = r->t + seconds;
+	while (r->t < end - 1e-9) {
+		r->step();
+		++w.steps;
+		w.arrived += r->g.obj == 3 ? 1 : 0;
+		w.least = std::min(w.least, std::fabs(r->g.width - r->requested()));
+	}
+	w.travelled = std::fabs(r->g.width - from);
+	return w;
+}
+
+void testOwnSpeed() {
+	std::printf("13. Speeds below the fastest are the gripper's own\n");
+	Params p = activating();
+	p.triggers = true;
+	p.deviceSpeed = 1.0;
+	p.stickSpeed = 250.0;
+	p.lead = 15.0;
+	p.speedMin = 30.0;
+	p.speedMax = 250.0;
+
+	// As it was at first: the gripper at full speed, the target creeping.
+	{
+		Rig old(p);
+		old.start();
+		arrow(&old, false, true, 0.1);
+		arrow(&old, false, true, 0.1);
+		arrow(&old, false, true, 0.1);
+		press(&old, true, false, false, false);
+		old.run(0.2);
+		const Run w = watch(&old, 0.8);
+		check(near(old.g.speed, 1.0) && w.arrived > w.steps / 2,
+				strf("without the gripper's speeds, at 88 mm/s: its speed setting stays 1.00 and it arrives at its request in "
+						"%d of %d turns (a stop each time: the stutter)", w.arrived, w.steps));
+		press(&old, false, false, false, false);
+		old.run(0.3);
+	}
+
+	p.ownSpeedMin = 30.0;
+	p.ownSpeedMax = 250.0;
+	Rig r(p);
+	r.start();
+	check(r.core.ownSpeedPaces() && near(r.core.deviceSpeedFor(250.0), 1.0) && near(r.core.deviceSpeedFor(30.0), 0.0) &&
+			near(r.core.deviceSpeedFor(140.0), 0.5) && near(r.core.deviceSpeedFor(10.0), 0.0),
+			"the gripper's speed setting for a speed: 0 at 30 mm/s and below, 0.5 at 140, 1 at 250");
+
+	// The fastest: as before.
+	press(&r, true, false, false, false);
+	r.run(0.1);
+	Run w = watch(&r, 0.3);
+	check(near(r.g.speed, 1.0) && w.arrived == 0 && w.travelled > 0.3 * 235.0,
+			strf("250 mm/s: speed setting 1.00, %.0f mm/s, never at its request while L2 is held", w.travelled / 0.3));
+	press(&r, false, false, false, false);
+	double atRelease = r.g.width;
+	r.run(0.5);
+	check(atRelease - r.g.width < 15.0 + 2.0 * COUNT, strf("let go: it runs on %.1f mm, within the lead of 15", atRelease - r.g.width));
+	press(&r, false, true, false, false);
+	r.run(1.5);
+	press(&r, false, false, false, false);
+	r.run(0.3);
+	check(r.g.width > STROKE - 1.0, "L1 held: open again");
+
+	// Three steps down: 88 mm/s.
+	arrow(&r, false, true, 0.1);
+	arrow(&r, false, true, 0.1);
+	arrow(&r, false, true, 0.1);
+	check(near(r.core.speedNow(), 88.39, 0.01), "three steps down: 88 mm/s");
+	press(&r, true, false, false, false);
+	r.run(0.2);
+	w = watch(&r, 0.8);
+	check(near(r.g.speed, (88.39 - 30.0) / 220.0, 0.002),
+			strf("L2 held: the requests carry the gripper's speed for it, %.3f", r.g.speed));
+	check(w.travelled / 0.8 > 84.0 && w.travelled / 0.8 < 93.0, strf("it closes at %.1f mm/s", w.travelled / 0.8));
+	check(w.arrived == 0 && w.least > 15.0 - 3.0 * 88.39 * STEP,
+			strf("and never arrives while L2 is held: the request stays at least %.1f mm ahead (the lead: 15)", w.least));
+	press(&r, false, false, false, false);
+	atRelease = r.g.width;
+	r.run(0.5);
+	const double shortLead = 15.0 * 88.39 / 250.0;
+	check(atRelease - r.g.width < shortLead + 2.0 * COUNT && std::fabs(r.g.width - r.requested()) < COUNT,
+			strf("let go: it runs on %.1f mm and stands, within the lead that goes with the speed (%.1f mm)",
+					atRelease - r.g.width, shortLead));
+	const int movesThen = r.g.moves;
+	r.run(1.0);
+	check(r.g.moves == movesThen, "... and nothing more is sent");
+
+	// The slowest, opening.
+	size_t from = r.said.size();
+	arrow(&r, false, true, 2.0);
+	check(near(r.core.speedNow(), 30.0) && r.heard("the slowest", from), "down held: 30 mm/s, the slowest");
+	press(&r, false, true, false, false);
+	r.run(0.2);
+	w = watch(&r, 1.0);
+	check(near(r.g.speed, 0.0) && w.arrived == 0 && w.travelled > 27.0 && w.travelled < 33.0,
+			strf("L1 held: speed setting 0.00, opens at %.1f mm/s, never at its request", w.travelled));
+	press(&r, false, false, false, false);
+	atRelease = r.g.width;
+	r.run(0.5);
+	check(r.g.width - atRelease < 15.0 * 30.0 / 250.0 + 2.0 * COUNT, strf("let go: it runs on %.1f mm", r.g.width - atRelease));
+
+	// An object, at the slowest: the request stays beyond it, also after L2 is let go.
+	r.g.object = r.g.width - 20.0;
+	from = r.said.size();
+	press(&r, true, false, false, false);
+	r.run(1.5);
+	check(r.g.width == r.g.object && r.heard("closing stopped by contact", from) && r.core.inContact(),
+			"closing on an object at 30 mm/s: stopped by contact");
+	const double beyond = r.g.width - r.requested();
+	check(beyond > 2.0 * COUNT && beyond <= 15.0 + COUNT, strf("the request is %.1f mm beyond it (the lead at most)", beyond));
+	const int movesHeld = r.g.moves;
+	press(&r, false, false, false, false);
+	r.run(1.0);
+	check(r.g.moves == movesHeld && r.g.width - r.requested() == beyond && r.core.inContact(),
+			"L2 let go on the object: the request stays where it is, nothing is sent, the grip holds");
+	press(&r, false, true, false, false);
+	r.run(0.3);
+	check(r.g.width > r.g.object + 3.0, "L1: it opens at once");
+	press(&r, false, false, false, false);
+	r.run(0.3);
+	r.g.object = -1.0;
+
+	// A full opening is not cut short by letting the trigger go.
+	press(&r, true, false, false, false);
+	r.run(1.0);
+	press(&r, false, false, false, false);
+	r.run(0.3);
+	press(&r, false, true, true, false);
+	r.run(0.1);
+	press(&r, false, false, false, false);
+	r.run(1.5);
+	check(r.g.width == STROKE && near(r.g.speed, 1.0), "L1 + cross, let go at once: it opens fully, at the gripper's full speed");
+
+	// The controller goes away with L2 held.
+	press(&r, true, false, false, false);
+	r.run(0.5);
+	r.controller = false;
+	atRelease = r.g.width;
+	r.run(1.5);
+	check(atRelease - r.g.width < 0.5 * 30.0 + 15.0 * 30.0 / 250.0 + 2.0 * COUNT && std::fabs(r.g.width - r.requested()) < COUNT,
+			strf("the controller gone with L2 held: it stops %.1f mm on (the half second without messages, then the lead)",
+					atRelease - r.g.width));
+	r.controller = true;
+	press(&r, false, false, false, false);
+	r.run(0.2);
+
+	// The stick, proportional: a deflection too small for the gripper's
+	// slowest speed is paced by the target, with the gripper at its slowest.
+	Params ps = p;
+	ps.triggers = false;
+	Rig stick(ps);
+	stick.start();
+	stick.hold(0.05 + 0.95 * 0.06);  // 15 mm/s
+	stick.run(0.5);
+	w = watch(&stick, 2.0);
+	check(near(stick.g.speed, 0.0) && w.travelled / 2.0 > 13.0 && w.travelled / 2.0 < 17.0,
+			strf("the stick at 15 mm/s, below the gripper's slowest: %.1f mm/s, speed setting 0.00", w.travelled / 2.0));
+	stick.hold(HALF);  // 125 mm/s
+	stick.run(0.1);
+	w = watch(&stick, 0.4);
+	check(near(stick.g.speed, (125.0 - 30.0) / 220.0, 0.002) && w.arrived == 0 && w.travelled / 0.4 > 118.0 && w.travelled / 0.4 < 132.0,
+			strf("the stick at half: %.1f mm/s at the gripper's own speed for it", w.travelled / 0.4));
+	stick.letGo();
+	stick.run(0.5);
+}
+
 int main() {
 	testStart();
 	testStick();
@@ -1053,6 +1402,9 @@ int main() {
 	testSilence();
 	testRestartsThatFail();
 	testOddOnes();
+	testTriggers();
+	testSpeedButtons();
+	testOwnSpeed();
 	check(requestsToUnreadyGripper == 0, strf("in all of the above, %d position requests went to a gripper that was not activated, ready and free of faults",
 			requestsToUnreadyGripper));
 	std::printf("%d checks, %d failed\n", checks, failures);

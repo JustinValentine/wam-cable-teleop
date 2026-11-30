@@ -50,6 +50,76 @@ struct Params {
 
 typedef Eigen::Matrix<double, 4, 1> Vec4;
 
+/* The feedforward's share of the friction elements by how fast a joint turns
+ * (CableDriveDynamics; --ff-friction-rest). Friction is what keeps an arm
+ * where it was left: with most of it fed forward, a small steady push (a
+ * sensor's offset through the force channel, a gravity error) moves the arm
+ * once the hand is off, and easing the feedforward off at rest does not help,
+ * since it comes back with the first motion. So a joint that is nearly still
+ * gets the smaller share `rest`, and keeps that much more of its friction to
+ * stand on; one that moves gets `moving`. Between REST_SPEED and MOVING_SPEED
+ * the share goes smoothly from one to the other, on the joint's speed
+ * low-passed at SPEED_FILTER_HZ (libbarrett's velocity reads 2 to 8 mrad/s at
+ * rest after that filter). rest negative, or not below moving: `moving` at
+ * every speed. */
+const double REST_SPEED = 0.020;     // rad/s
+const double MOVING_SPEED = 0.080;   // rad/s
+const double SPEED_FILTER_HZ = 10.0;
+inline double speedShare(double speed, double rest, double moving) {
+	if (!(rest >= 0.0) || rest >= moving) {
+		return moving;
+	}
+	double x = (speed - REST_SPEED) / (MOVING_SPEED - REST_SPEED);
+	x = x < 0.0 ? 0.0 : (x > 1.0 ? 1.0 : x);
+	return rest + (moving - rest) * x * x * (3.0 - 2.0 * x);
+}
+
+/* The feedforward's friction elements on a joint that stands still
+ * (Model::relaxFeedforward(); CableDriveDynamics). Still: the joint has stayed
+ * within STILL_BAND of where it was for STILL_TIME (2 mrad/s and slower moves
+ * that little in that time; the encoders step 0.04 to 0.1 mrad). Its elements
+ * then lose their stretch with the time constant RELAX_TIME, so the steady
+ * push the way the arm last went is gone within a second or two of the arm
+ * coming to rest. A joint that moves at all, even slowly, stretches them
+ * again within its slip displacements (0.3 to 15 mrad at the joint): the help
+ * for a slow move is as before. The estimate's elements do not relax. */
+const double STILL_BAND = 0.0005;  // rad
+const double STILL_TIME = 0.25;    // s
+const double RELAX_TIME = 0.5;     // s
+
+/* The friction share in contact (CableDriveDynamics::setFeedforwardContact;
+ * --ff-friction-contact). In a held press the leader swings against the
+ * follower at 2 to 3 Hz: the contact force comes back to the leader late, so
+ * the force channel feeds the swing, and the arms' friction is what takes its
+ * energy. The share fed forward is that much of the friction given away (in
+ * recorded presses the feedforward returned 9 to 11 of the 15 to 21
+ * N m s/rad that the leader's J2 friction took). So with the contact level
+ * (ft_core::ContactLevel: 0 in free motion, 1 in a firm contact) the share
+ * goes from its free-motion value to `keep` times that; free motion stays as
+ * light as it is. keep 1, or not a number from 0 to 1: no change.
+ *
+ * ContactFade is the level as the feedforward uses it: it moves by at most
+ * its whole range in CONTACT_FADE_TIME, so a link that drops, or a level
+ * that is switched off, never steps the feedforward torque. */
+const double CONTACT_FADE_TIME = 0.1;  // s
+inline double contactShare(double share, double level, double keep) {
+	if (!(keep >= 0.0) || keep >= 1.0) {
+		return share;
+	}
+	const double l = level > 0.0 ? (level < 1.0 ? level : 1.0) : 0.0;  // not a number: 0
+	return share * (1.0 - l * (1.0 - keep));
+}
+struct ContactFade {
+	double level;  // 0..1, as applied
+	ContactFade() : level(0.0) {}
+	double step(double wanted, double period) {
+		const double w = wanted > 0.0 ? (wanted < 1.0 ? wanted : 1.0) : 0.0;  // not a number: 0
+		const double most = period / CONTACT_FADE_TIME;
+		level = w > level ? (w - level < most ? w : level + most) : (level - w < most ? w : level - most);
+		return level;
+	}
+};
+
 class Model {
 public:
 	explicit Model(const Params& p) : p(p), started(false) {
@@ -82,23 +152,33 @@ public:
 		const Vec4 dqStep = q - qPrev;
 		qPrev = q;
 		const Vec4 dx = TM * dqStep;
-		Vec4 fm;
+		Vec4 fm, fmF;
+		double ff = 0.0;
 		for (int m = 0; m < 4; ++m) {
 			double f = 0.0;
 			for (int i = 0; i < KM; ++i) {
 				zm[m][i] = clamp(zm[m][i] + dx[m], p.motorDelta[i]);
 				f += p.motorW[m][i] * zm[m][i] / p.motorDelta[i];
+				zmF[m][i] = clamp(zmF[m][i] + dx[m], p.motorDelta[i]);
+				ff += p.motorW[m][i] * zmF[m][i] / p.motorDelta[i];
 			}
 			fm[m] = f;
+			fmF[m] = ff;
+			ff = 0.0;
 		}
 		hyst = TM.transpose() * fm;
+		hystF = TM.transpose() * fmF;
 		for (int j = 0; j < 2; ++j) {
 			double f = 0.0;
 			for (int i = 0; i < KJ; ++i) {
 				zj[j][i] = clamp(zj[j][i] + dqStep[1 + j], p.jointDelta[i]);
 				f += p.jointW[j][i] * zj[j][i] / p.jointDelta[i];
+				zjF[j][i] = clamp(zjF[j][i] + dqStep[1 + j], p.jointDelta[i]);
+				ff += p.jointW[j][i] * zjF[j][i] / p.jointDelta[i];
 			}
 			hyst[1 + j] += f;
+			hystF[1 + j] += ff;
+			ff = 0.0;
 		}
 
 		// rigid body: W is linear in ddq, so inertia = (W(q,dq,ddq) - W(q,dq,0)) beta
@@ -137,6 +217,34 @@ public:
 	const Vec4& gravityCoriolis() const { return rbNoAcc; }  // W(q, dq, 0) beta
 	const Vec4& inertia() const { return inert; }             // links and rotors
 	const Vec4& hysteresis() const { return hyst; }           // the friction elements
+	/* The friction elements as the feedforward uses them: a second set, driven
+	 * by the same motion, whose stretch relaxes on a joint that stands still
+	 * (relaxFeedforward()). The elements keep the friction of the last motion
+	 * as long as the arm stands; fed forward, that is a steady push the way
+	 * the arm last went (once the move to the sync pose left 1.7 N m on
+	 * J1 and J3, 1.2 N m of it fed forward at a rest share of 0.7, and the
+	 * arms fell from the link on). The estimate keeps hysteresis(). */
+	const Vec4& hysteresisFeedforward() const { return hystF; }
+	/* Each of the feedforward's elements on these joints (still[0..3], J1-J4)
+	 * keeps `keep` (0..1) of its stretch; a motor's elements when every joint
+	 * it drives is still (motors 2 and 3 drive J2 and J3 together). */
+	void relaxFeedforward(const bool still[4], double keep) {
+		const bool motorStill[4] = {still[0], still[1] && still[2], still[1] && still[2], still[3]};
+		for (int m = 0; m < 4; ++m) {
+			if (motorStill[m]) {
+				for (int i = 0; i < KM; ++i) {
+					zmF[m][i] *= keep;
+				}
+			}
+		}
+		for (int j = 0; j < 2; ++j) {
+			if (still[1 + j]) {
+				for (int i = 0; i < KJ; ++i) {
+					zjF[j][i] *= keep;
+				}
+			}
+		}
+	}
 	const Vec4& viscousFriction() const { return viscous; }
 	const Vec4& offset() const { return off; }
 	Vec4 full() const { return rbNoAcc + inert + hyst + viscous + off; }
@@ -175,12 +283,12 @@ private:
 	void zero() {
 		for (int m = 0; m < 4; ++m) {
 			for (int i = 0; i < KM; ++i) {
-				zm[m][i] = 0.0;
+				zm[m][i] = zmF[m][i] = 0.0;
 			}
 		}
 		for (int j = 0; j < 2; ++j) {
 			for (int i = 0; i < KJ; ++i) {
-				zj[j][i] = 0.0;
+				zj[j][i] = zjF[j][i] = 0.0;
 			}
 		}
 		for (int i = 0; i < 4; ++i) {
@@ -192,6 +300,7 @@ private:
 		rbNoAcc.setZero();
 		inert.setZero();
 		hyst.setZero();
+		hystF.setZero();
 		viscous.setZero();
 		off.setZero();
 	}
@@ -202,9 +311,10 @@ private:
 	double W0[120], W1[120], W2[120];
 	double qLast[4], dqLast[4];
 	double zm[4][KM], zj[2][KJ];
+	double zmF[4][KM], zjF[2][KJ];  // hysteresisFeedforward()'s elements
 	Vec4 qPrev;
 	bool started;
-	Vec4 rbNoAcc, inert, hyst, viscous, off;
+	Vec4 rbNoAcc, inert, hyst, hystF, viscous, off;
 };
 
 }  // namespace cable_model

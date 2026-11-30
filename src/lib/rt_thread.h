@@ -21,6 +21,7 @@
 
 #include <atomic>
 #include <cstdio>
+#include <string>
 
 namespace rt_thread {
 
@@ -74,28 +75,42 @@ inline bool lockMemory() {
 	return mlockall(MCL_CURRENT | MCL_FUTURE) == 0;
 }
 
-inline void print(const char* who, const Report& r) {
+/* What the control thread is, in one line ending with a newline. */
+inline std::string describe(const char* who, const Report& r) {
+	char part[200];
 	if (!r.done) {
-		printf("%s control thread: not configured yet (the loop has not run).\n", who);
-		return;
+		std::snprintf(part, sizeof(part), "%s control thread: not configured yet (the loop has not run).\n", who);
+		return part;
 	}
-	printf("%s control thread: %s priority %d", who, policyName(r.policyAfter), r.priorityAfter);
+	std::snprintf(part, sizeof(part), "%s control thread: %s priority %d", who, policyName(r.policyAfter), r.priorityAfter);
+	std::string out = part;
 	if (r.policyBefore != r.policyAfter) {
-		printf(" (the library started it as %s)", policyName(r.policyBefore));
+		std::snprintf(part, sizeof(part), " (the library started it as %s)", policyName(r.policyBefore));
+		out += part;
 	}
 	if (r.schedError != 0) {
-		printf("; COULD NOT make it real-time (error %d: needs rtprio, e.g. the wam_ros container)", r.schedError);
+		std::snprintf(part, sizeof(part), "; COULD NOT make it real-time (error %d: needs rtprio, e.g. the wam_ros container)", r.schedError);
+		out += part;
 	}
 	if (r.cpuAsked >= 0) {
 		if (r.affinityError != 0) {
-			printf("; could not pin it to CPU %d (error %d)", r.cpuAsked, r.affinityError);
+			std::snprintf(part, sizeof(part), "; could not pin it to CPU %d (error %d)", r.cpuAsked, r.affinityError);
 		} else {
-			printf("; pinned to CPU %d", r.cpuAsked);
+			std::snprintf(part, sizeof(part), "; pinned to CPU %d", r.cpuAsked);
 		}
 	} else {
-		printf("; not pinned (was on CPU %d)", r.cpuNow);
+		std::snprintf(part, sizeof(part), "; not pinned (was on CPU %d)", r.cpuNow);
 	}
-	printf(".\n");
+	out += part;
+	return out + ".\n";
+}
+/* It is real-time, and pinned if that was asked: nothing an operator has to read. */
+inline bool asAsked(const Report& r) {
+	return r.done && r.schedError == 0 && (r.policyAfter == SCHED_FIFO || r.policyAfter == SCHED_RR) &&
+	       (r.cpuAsked < 0 || r.affinityError == 0);
+}
+inline void print(const char* who, const Report& r) {
+	printf("%s", describe(who, r).c_str());
 }
 
 }  // namespace rt_thread

@@ -30,6 +30,26 @@
  * which the manual says can miss a grasp. Reversing the stick starts from the
  * measured opening, so opening responds at once.
  *
+ * Two more buttons (the arrows up and down) make the stick's or the triggers'
+ * speed faster and slower, one step of lib/speed_buttons.h per press and more
+ * while held, between speedMin and speedMax. The lead goes with the speed, so
+ * a slow speed also stops short: at a tenth of the speed the fingers run on
+ * by a tenth as much after the trigger is let go. They work without the
+ * deadman: they move nothing.
+ *
+ * A speed below the gripper's own has to be the gripper's own speed, set in
+ * the request (ownSpeedMin and ownSpeedMax say what its speed setting means in
+ * mm/s). A target that creeps along count by count with the gripper at full
+ * speed makes it dart to every count and stop there: on the real 2F-140 that
+ * was a stutter at every speed below its fastest. So with those
+ * two set, a deflected stick or a held trigger puts the target the whole
+ * `lead` ahead at once and keeps it there, each request carries the speed
+ * wanted as the gripper's own, and the gripper runs without arriving. When the
+ * stick or the trigger is let go the target comes back to the lead that goes
+ * with the speed, which stops the fingers as short as before; in contact it
+ * stays where it is, beyond the object. Below the gripper's slowest speed the
+ * target sets the pace again, with the gripper at its slowest.
+ *
  * A request goes out only in a step whose status read arrived and showed the
  * gripper activated, ready and without a fault. Its health otherwise:
  *   SILENT      no status for silentAfter: not connected yet, the serial
@@ -67,6 +87,8 @@
 #include <cstdio>
 #include <string>
 #include <vector>
+
+#include "speed_buttons.h"
 
 namespace robotiq_teleop {
 
@@ -106,7 +128,12 @@ struct Fault {
 struct Params {
 	double stroke = 140.0;           // mm, the opening at position count 0 (2F-140)
 	double stickSpeed = 50.0;        // mm/s the target opening moves at full stick
+	double speedMin = 0.0;           // mm/s, the slowest and the fastest the speed buttons take it to;
+	double speedMax = 0.0;           //   0: stickSpeed (with both 0 the buttons do nothing)
 	double deviceSpeed = 0.3;        // 0-1, the gripper's own speed in every request (2F-140: 30 to 250 mm/s)
+	double ownSpeedMin = 0.0;        // mm/s, the gripper's speed at device speed 0 and at 1 (2F-140: 30 and 250).
+	double ownSpeedMax = 0.0;        //   Both set: its own speed paces a stick or trigger motion, and deviceSpeed
+	                                 //   is the most a request asks for. 0: the target paces it, at deviceSpeed.
 	double force = 0.5;              // 0-1, its force in every request (2F-140: 10 to 125 N)
 	double lead = 5.0;               // mm the stick moves the target ahead of the measured opening at most
 	double deadband = 0.05;          // stick deflection that counts as centred
@@ -120,6 +147,7 @@ struct Params {
 	double stillAfter = 2.0;         // s "moving" without moving before it is reported
 	bool autoActivate = false;       // at the start, activate a gripper that is not activated without asking
 	bool autoRestart = false;        // restart without asking whenever a restart is needed
+	bool triggers = false;           // the controls are the triggers (triggerJoy()); here it words the notes
 };
 
 /* The latest joystick message. */
@@ -130,7 +158,20 @@ struct Joy {
 	bool open = false;     // cross
 	bool restart = false;  // circle
 	double axis = 0.0;     // stick y: +1 up (close), -1 down (open)
+	bool faster = false;   // the speed buttons (the arrows up and down)
+	bool slower = false;
 };
+
+/* The triggers as the controls, with the stick left to something else (the
+ * follower's --j7-stick): L2 held closes and L1 held opens, at the speed of a
+ * full stick. Either trigger stands in for the deadman, so cross and circle
+ * work with either as they do with L2; while one of those is pressed, or both
+ * triggers are, nothing moves. Sets j's deadman and axis; its open and restart
+ * are to be set already. */
+inline void triggerJoy(bool close, bool open, Joy* j) {
+	j->deadman = close || open;
+	j->axis = (j->open || j->restart || close == open) ? 0.0 : (close ? 1.0 : -1.0);
+}
 
 /* One read of the gripper's status registers. */
 struct Status {
@@ -196,6 +237,13 @@ public:
 		params.deviceSpeed = clamp(params.deviceSpeed, 0.0, 1.0);
 		params.force = clamp(params.force, 0.0, 1.0);
 		params.stickSpeed = std::max(0.0, params.stickSpeed);
+		paced = params.ownSpeedMin > 0.0 && params.ownSpeedMax > params.ownSpeedMin;
+		driveSpeed = params.deviceSpeed;
+		stepping = params.stickSpeed > 0.0 && (params.speedMin > 0.0 || params.speedMax > 0.0);
+		if (stepping) {
+			speed = speed_buttons::Stepper(params.stickSpeed, params.speedMin > 0.0 ? params.speedMin : params.stickSpeed,
+					params.speedMax > 0.0 ? params.speedMax : params.stickSpeed);
+		}
 	}
 
 	/* A restart asked for from outside the joystick (the node's service).
@@ -352,6 +400,24 @@ public:
 	double getTarget() const { return target; }      // mm; meaningful when READY
 	bool inContact() const { return holding; }
 	bool joystickFresh() const { return joyFresh; }
+	/* mm/s at full stick or a held trigger, as the speed buttons left it, and
+	 * the lead that goes with it. */
+	double speedNow() const { return stepping ? speed.value() : params.stickSpeed; }
+	double leadNow() const {
+		const double twoCounts = 2.0 * params.stroke / 255.0;
+		return stepping ? std::max(twoCounts, params.lead * speed.value() / params.stickSpeed) : params.lead;
+	}
+	/* Whether the gripper's own speed paces the motion (ownSpeedMin and
+	 * ownSpeedMax set), and the device speed, 0 to 1, a request for v mm/s
+	 * carries then. */
+	bool ownSpeedPaces() const { return paced; }
+	double deviceSpeedFor(double v) const {
+		if (!paced) {
+			return params.deviceSpeed;
+		}
+		return std::min(params.deviceSpeed,
+				clamp((v - params.ownSpeedMin) / (params.ownSpeedMax - params.ownSpeedMin), 0.0, 1.0));
+	}
 	const Status& lastStatus() const { return last; }  // the last one that arrived
 	const Params& getParams() const { return params; }
 	/* Restarts finished, whichever way, and how the last one ended. */
@@ -455,8 +521,13 @@ private:
 		in.fresh = joy.valid && now - joy.stamp <= params.joyTimeout;
 		in.openPress = false;
 		if (in.fresh && !joyFresh) {
-			say("navigation controller connected: L2 + stick up/down closes/opens, L2 + X opens fully, "
-					"L2 + circle held %g s restarts the gripper.", params.restartHold);
+			if (params.triggers) {
+				say("navigation controller connected: L2 closes, L1 opens (held); with either, X opens fully "
+						"and circle held %g s restarts the gripper.", params.restartHold);
+			} else {
+				say("navigation controller connected: L2 + stick up/down closes/opens, L2 + X opens fully, "
+						"L2 + circle held %g s restarts the gripper.", params.restartHold);
+			}
 		} else if (!in.fresh && joyFresh) {
 			say("no joystick message for %g s (the controller off or out of range): holding.", params.joyTimeout);
 		} else if (!in.fresh && !joySeen && !joyMissed && now - firstStep > CONTROLLER_WITHIN) {
@@ -470,7 +541,12 @@ private:
 			openHeld = false;
 			circleSince = -1.0;
 			circleFired = false;
+			speed.release();
 			return in;
+		}
+		if (stepping && speed.update(now, joy.faster, joy.slower) != speed_buttons::NONE) {
+			say("speed %.0f mm/s%s (up arrow: faster, down arrow: slower).", speed.value(),
+					speed.atHighest() ? ", the fastest" : (speed.atLowest() ? ", the slowest" : ""));
 		}
 		const bool open = joy.deadman && joy.open;
 		in.openPress = open && !openHeld;  // once per press, however long it is held
@@ -510,26 +586,47 @@ private:
 		const double count = params.stroke / 255.0;
 		noteContact(status);
 
+		const double a = in.fresh && joy.deadman && !in.openPress ? stick(joy.axis) : 0.0;
 		if (in.openPress) {
 			target = params.stroke;
+			driveSpeed = params.deviceSpeed;
+			running = false;
 			say("L2 + X: opening fully.");
-		} else if (in.fresh && joy.deadman) {
-			const double a = stick(joy.axis);
+		} else if (a != 0.0) {
+			// The gripper's own speed for it, where it goes that slowly: then
+			// the target goes the whole lead ahead at once and the gripper
+			// sets the pace. Otherwise the target does, as it moves.
+			const double v = std::fabs(a) * speedNow();
+			const bool own = paced && v >= params.ownSpeedMin;
+			const double ahead = own ? params.lead : leadNow();
+			const double moved = own ? params.lead : v * dt;
+			driveSpeed = deviceSpeedFor(v);
+			running = true;
 			if (a > 0.0) {  // up: close
 				if (target > actual + count) {
 					target = actual;  // from where the gripper is, not from where the target was left
 				}
-				target = std::max(target - a * params.stickSpeed * dt, std::min(target, actual - params.lead));
-			} else if (a < 0.0) {  // down: open
+				target = std::max(target - moved, std::min(target, actual - ahead));
+			} else {  // down: open
 				if (target < actual - count) {
 					target = actual;
 				}
-				target = std::min(target - a * params.stickSpeed * dt, std::max(target, actual + params.lead));
+				target = std::min(target + moved, std::max(target, actual + ahead));
 			}
 		} else if (!in.fresh) {
 			// The controller is gone: stop what is under way (a full opening).
 			// A grip stays: its target is within the lead already.
-			target = clamp(target, actual - params.lead, actual + params.lead);
+			target = clamp(target, actual - leadNow(), actual + leadNow());
+			running = false;
+		} else if (running) {
+			// The stick or the trigger was let go. Paced by the gripper the
+			// target is the whole lead ahead: back to the lead that goes with
+			// the speed, so the fingers stop as short as they did. Not in
+			// contact: the request stays where it is, beyond the object.
+			if (paced && !holding) {
+				target = clamp(target, actual - leadNow(), actual + leadNow());
+			}
+			running = false;
 		}
 		target = clamp(target, 0.0, params.stroke);
 
@@ -537,7 +634,7 @@ private:
 		if (c != sentCount) {
 			pending.kind = Action::MOVE;
 			pending.width = widthFromCount(c, params.stroke);
-			pending.speed = params.deviceSpeed;
+			pending.speed = paced ? driveSpeed : params.deviceSpeed;
 			pending.force = params.force;
 			pendingCount = c;
 			if (holding && (heldBy == 2 ? pending.width >= heldAt : pending.width <= heldAt)) {
@@ -596,6 +693,8 @@ private:
 		atStart = false;
 		target = s.width;
 		sentCount = countFromWidth(target, params.stroke);
+		driveSpeed = params.deviceSpeed;
+		running = false;
 		moves = 0;
 		moveFailed = false;
 		moveFailures = 0;
@@ -856,6 +955,11 @@ private:
 	bool openHeld = false;
 	double circleSince = -1.0;
 	bool circleFired = false;
+	bool stepping = false;           // the speed buttons do something
+	bool paced = false;              // the gripper's own speed paces the motion (ownSpeedMin, ownSpeedMax)
+	double driveSpeed = 0.0;         // 0-1, the device speed of the motion under way, when paced
+	bool running = false;            // the stick or a trigger moved the target, and was not let go since
+	speed_buttons::Stepper speed;    // mm/s at full stick, when stepping
 
 	// READY
 	double target = 0.0;      // mm

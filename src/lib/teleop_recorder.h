@@ -20,7 +20,11 @@
  *   TELEOPLOG 1 <columns>
  *   <column names, comma separated>
  *   <free text: program, settings, start time>
- * scripts/teleop_log.py reads it (summary, CSV, NPZ). */
+ * scripts/teleop_log.py reads it (summary, CSV, NPZ).
+ *
+ * A tap (setTap) gets the rows the writer thread has just taken from the ring,
+ * in the writer thread, before the ring may reuse them: live_view.h sends a
+ * thinned copy to a viewer that way, at no cost to the loop. */
 
 #include <unistd.h>
 
@@ -33,13 +37,22 @@
 #include <thread>
 #include <vector>
 
+/* Rows as the writer thread takes them from the ring (count rows of width
+ * doubles). Called in the writer thread only, never in the loop; it must not
+ * wait. */
+class RecorderTap {
+public:
+	virtual ~RecorderTap() {}
+	virtual void take(const double* rows, size_t count, size_t width) = 0;
+};
+
 class TeleopRecorder {
 public:
 	/* capacity: rows the ring holds (a power of two); 32768 is 65 s at 500 Hz. */
 	TeleopRecorder(const std::string& path, const std::vector<std::string>& columns, const std::string& note,
 	               size_t capacity = 32768)
 		: path(path), width(columns.size()), capacity(capacity), ring(capacity * columns.size(), 0.0),
-		  head(0), tail(0), droppedRows(0), writtenRows(0), failed(false), stopping(false), file(NULL) {
+		  head(0), tail(0), droppedRows(0), writtenRows(0), failed(false), stopping(false), tap(NULL), file(NULL) {
 		if (width == 0 || capacity == 0 || (capacity & (capacity - 1)) != 0) {
 			throw std::invalid_argument("TeleopRecorder: needs columns and a power-of-two capacity");
 		}
@@ -80,6 +93,9 @@ public:
 	/* The disk refused a write (full, removed): rows are no longer saved. */
 	bool writeFailed() const { return failed.load(std::memory_order_relaxed); }
 	const std::string& getPath() const { return path; }
+	/* A tap for the rows (NULL: none). It must outlive the writer: close()
+	 * the recorder before the tap goes. */
+	void setTap(RecorderTap* t) { tap.store(t, std::memory_order_release); }
 
 	/* Writes what is left and closes the file. */
 	void close() {
@@ -124,6 +140,10 @@ private:
 					writtenRows.fetch_add(rows, std::memory_order_relaxed);
 				}
 			}
+			RecorderTap* const listener = tap.load(std::memory_order_acquire);
+			if (listener != NULL) {
+				listener->take(&ring[first * width], rows, width);
+			}
 			tail.store(t + rows, std::memory_order_release);
 		}
 		std::fflush(file);
@@ -135,6 +155,7 @@ private:
 	std::atomic<size_t> head, tail;
 	std::atomic<unsigned long> droppedRows, writtenRows;
 	std::atomic<bool> failed, stopping;
+	std::atomic<RecorderTap*> tap;
 	FILE* file;
 	std::thread writer;
 
