@@ -46,6 +46,7 @@ struct Params {
 	double motorViscous[4];     // Nm s/rad at the motor
 	double rotor[4];            // kg m^2 at the motor
 	double offset[4];           // Nm at the joint
+	double tilt[2];             // base tilt, rad (arm_gravity::Model::tiltTorque; headers without it: 0)
 };
 
 typedef Eigen::Matrix<double, 4, 1> Vec4;

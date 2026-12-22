@@ -98,11 +98,10 @@ find_package(Eigen3 REQUIRED)
 
 ## The C++ cable-drive model against the Python identification (test/data).
 add_executable(cable_model_tests test/test_cable_drive_model.cpp)
-target_include_directories(cable_model_tests PRIVATE ${EIGEN3_INCLUDE_DIR} src/lib)
+target_include_directories(cable_model_tests PRIVATE ${EIGEN3_INCLUDE_DIR} src/lib test/data)
 target_compile_definitions(cable_model_tests PRIVATE TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/test/data")
 
-## lib/arm_gravity.h against the identification's gravity model:
-## arm_gravity_tests <wam8g.conf> <wam7w.conf>
+## lib/arm_gravity.h against the identification's gravity model.
 add_executable(arm_gravity_tests test/test_arm_gravity.cpp)
 link_arm_library(arm_gravity_tests "${BARRETT_LEADER_PREFIX}" WAM8G)
 target_include_directories(arm_gravity_tests PRIVATE src/lib)
@@ -159,7 +158,7 @@ target_include_directories(wrist_friction_tests PRIVATE src/lib)
 ## follower's kinematics and a simulated sensor (on the follower's library).
 add_executable(tool_inertia_tests test/test_tool_inertia.cpp)
 link_arm_library(tool_inertia_tests "${BARRETT_FOLLOWER_PREFIX}")
-target_include_directories(tool_inertia_tests PRIVATE src/lib)
+target_include_directories(tool_inertia_tests PRIVATE src/lib test/data)
 
 ## The follower's contact signals (lib/ft_core.h: the gripper's turning, the
 ## contact onset) and the leader's contact transient (lib/contact_pulse.h):

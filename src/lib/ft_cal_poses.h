@@ -1,4 +1,4 @@
-/* The poses of `follower --ft-cal` (`wam ft-cal`): the arm goes to the wam8g
+/* The poses of `follower --ft-cal` (`wam cal gripper`): the arm goes to the wam8g
  * sync pose (lib/wam8g_teleop.h, the pose every teleop session links at) and
  * stays there with J1-J4 while the wrist alone turns the gripper through the
  * directions of gravity, pausing in each pose, so that scripts/ft_tool_cal.py

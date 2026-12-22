@@ -26,14 +26,8 @@ def controller_acceleration(dq, T):
     return first_order(first_order(dq, 25.0, 0.0, 25.0, T), 0.0, 50.0, 50.0, T)
 
 
-class Filt:
-    """Evaluation / fitting filter: causal Butterworth on both sides of
-    tau = Phi theta (it commutes with the linear model), so torque noise above
-    the force channel's band does not drive the fit."""
-
-    def __init__(self, fc=10.0, order=2):
-        self.fc, self.order = fc, order
-
-    def __call__(self, x, T):
-        b, a = ss.butter(self.order, self.fc * 2 * T)
-        return ss.lfilter(b, a, x, axis=0)
+def lowpass(x, T, fc=10.0, order=2):
+    """The fit's filter: causal Butterworth, the same on both sides of tau = G theta (the model is linear, so
+    this changes nothing in it), so that torque noise above the teleop's band does not drive the fit."""
+    b, a = ss.butter(order, fc * 2 * T)
+    return ss.lfilter(b, a, x, axis=0)

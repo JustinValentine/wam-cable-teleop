@@ -6,6 +6,7 @@
 
 #include <sched.h>
 #include <unistd.h>
+#include <functional>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -1849,7 +1850,7 @@ void testWristDamper(int port) {
 	s = swing(10.0, 2.0, 5);
 	check(s.most > 0.41 && s.most < 0.45 && s.work < 0.0 && !s.others, "damper: J6 alike");
 	s = swing(10.0, 20.0, 6);
-	check(near(s.most, 3.0) && s.work < 0.0, "damper: held to 3 Nm (at 1 Nm a swing past 2.5 rad/s outran it)");
+	check(near(s.most, 3.0) && s.work < 0.0, "damper: held to 3 Nm (1 Nm until 2026-11-25: a swing past 2.5 rad/s then outran it)");
 	p.leader.setWristDamping(1.0);
 	s = swing(10.0, 1.0, 6);
 	check(s.most > 0.41 && s.most < 0.45, "damper: 1.0 Nm s/rad per unit of gain: twice the torque for the speed");
@@ -2545,32 +2546,49 @@ void testWristFriction(int port) {
 	check(followerTorque.value[4] > 0.19 && followerTorque.value[5] < -0.09, "wrist friction: (nearly all of it at these speeds)");
 }
 
-int main() {
-	testFtTorques();
-	testFtPair(25654);
-	testHandReflect(25674);
-	testWristFriction(25664);
-	testContactPulse(25684);
-	testHitThrough(25694);
-	testHitWrist(25704);
-	testWristDamper(25714);
-	testForceFast(25744);
-	testArmSupport(25754);
-	testFeedGuard(25734);
-	testVibrationSystem();
-	testVibration(25724);
-	testWristHold();
-	runPair(teleop_law::U4, false, 25554);
-	runPair(teleop_law::U6, true, 25564);
-	testFreshReference(25574);
-	testHalt(true, 25584);
-	testHalt(false, 25594);
-	testJ6Friction(25604);
-	testModeOverLink(25614);
-	testAgeReference(25624);
-	testRecording(25634);
-	testEstimatorSystems();
-	testRealtimeThread(25644);
+/* Run without arguments: every test, one after the other (several minutes; the
+ * links run in real time). With "PART PARTS", for example "2 8": only every
+ * eighth test, starting at the second, so that the parts can run side by side. */
+int main(int argc, char** argv) {
+	setvbuf(stdout, NULL, _IOLBF, 0);
+	const int part = argc > 2 ? atoi(argv[1]) : 1, parts = argc > 2 ? atoi(argv[2]) : 1;
+	if (part < 1 || part > parts) {
+		printf("usage: %s [PART PARTS]\n", argv[0]);
+		return 2;
+	}
+	const std::function<void()> tests[] = {
+		[] { testFtTorques(); },
+		[] { testFtPair(25654); },
+		[] { testHandReflect(25674); },
+		[] { testWristFriction(25664); },
+		[] { testContactPulse(25684); },
+		[] { testHitThrough(25694); },
+		[] { testHitWrist(25704); },
+		[] { testWristDamper(25714); },
+		[] { testForceFast(25744); },
+		[] { testArmSupport(25754); },
+		[] { testFeedGuard(25734); },
+		[] { testVibrationSystem(); },
+		[] { testVibration(25724); },
+		[] { testWristHold(); },
+		[] { runPair(teleop_law::U4, false, 25554); },
+		[] { runPair(teleop_law::U6, true, 25564); },
+		[] { testFreshReference(25574); },
+		[] { testHalt(true, 25584); },
+		[] { testHalt(false, 25594); },
+		[] { testJ6Friction(25604); },
+		[] { testModeOverLink(25614); },
+		[] { testAgeReference(25624); },
+		[] { testRecording(25634); },
+		[] { testEstimatorSystems(); },
+		[] { testRealtimeThread(25644); },
+	};
+	int n = 0;
+	for (const auto& test : tests) {
+		if (n++ % parts == part - 1) {
+			test();
+		}
+	}
 	printf("%d checks, %d failed\n", checks, failures);
 	return failures == 0 ? 0 : 1;
 }

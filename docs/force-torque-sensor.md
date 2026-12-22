@@ -23,9 +23,10 @@ leader through the position coupling alone.
 
 ## Setup
 
-1. `wam ft-cal`, once per gripper. It writes `ft_tool.conf` in the follower's
+1. `wam cal gripper`, once per gripper. It writes `ft_tool.conf` in the follower's
    configuration folder.
-2. `FOLLOWER_EXTRA="--ft all --ft-tool $FT_TOOL_IN"` in `wam_settings.sh`.
+2. `--ft all` and `--ft-tool` in the follower's list in `wam_settings.sh`
+   (they are there already).
 3. Put the follower in Idle before `wam teleop`. Its pane must print
    `Force/torque sensor: read every cycle` and the gripper's mass.
 4. Link as usual. The sensor's zero is taken at the link pose, in the air.
@@ -37,7 +38,7 @@ The sensor reads the gripper's weight too, and that changes as the wrist
 turns. `--ft arm`, `wrist` and `all` therefore need the gripper's mass and
 centre of mass.
 
-`wam ft-cal` starts the follower alone. After Shift-Activate the arm goes to
+`wam cal gripper` starts the follower alone. After Shift-Activate the arm goes to
 the sync pose and turns its wrist through 15 poses (`src/lib/ft_cal_poses.h`),
 pausing 2.5 s in each. `scripts/ft_tool_cal.py` then fits the mass, the centre
 of mass, the sensor's axes in the tool frame and its sign convention from the
@@ -50,7 +51,7 @@ newtons, which is not weight. The last poses turn J7 to show that load; it is
 printed, not fitted. In teleoperation it appears as a small false force near
 the ends of the wrist twist.
 
-`wam ft-cal FILE` fits an existing recording made with `--ft log`, in which
+`wam cal gripper FILE` fits an existing recording made with `--ft log`, in which
 nothing touched the gripper while the wrist was turned through its range.
 
 ## Reading the sensor
@@ -83,7 +84,7 @@ record a session in which the load is held with the gripper level and still
 for a few seconds, then:
 
 ```bash
-python3 scripts/grasp_lever.py teleop_logs/teleop_<time>_follower.tlog
+python3 scripts/grasp_lever.py workspace/teleop_logs/teleop_20261210_180416_follower.tlog
 ```
 
 It prints the lever at which the sensor sees the load and the option to start

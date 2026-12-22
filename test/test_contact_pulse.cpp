@@ -183,7 +183,7 @@ void testTurning() {
 	without.shake = with.shake = 3.0;
 	without.run(4.0);
 	with.run(4.0);
-	check(without.worstLevel > 0.8, "a wrist swung at 8 rad/s in free air, no lever in the calibration: the level takes it for a contact (as on the arms)");
+	check(without.worstLevel > 0.8, "a wrist swung at 8 rad/s in free air, no lever in the calibration: the level takes it for a contact (as on 2026-11-23)");
 	printf("       level at most: %.3f without the lever, %.4f with it; turning term up to %.1f N\n", without.worstLevel, with.worstLevel,
 	       with.signals.turning.turn);
 	check(with.worstLevel < 0.02, "the same with the lever: no contact");

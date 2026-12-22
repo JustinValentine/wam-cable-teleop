@@ -1,77 +1,79 @@
 # Running the teleop
 
-The launcher is `workspace/wam`, installed as `wam` on the robot computer. Its
-settings are in `wam_settings.sh` next to it.
-
 ## Start a session
 
-1. Both arms at home. Put the follower in Idle before starting: its
-   force/torque sensor only powers up in Idle.
-2. `wam teleop`
-3. Read the panes before activating. The leader prints its reference mode and
-   gains table; the follower prints `Force/torque sensor: read every cycle`
-   and the gripper's mass if the sensor is in use.
-4. Shift-Activate each arm when its pane asks.
-5. In each arm's pane type `l`, Enter. The arm moves to the sync pose by
-   itself. The follower then takes the sensor's zero there, so keep clear of
-   the gripper and keep it empty.
-6. At `Press [Enter] to link` press Enter in each pane. Both panes then say
-   `Linked with remote WAM`.
+1. Switch the arms' power on and release both E-stops. Put each arm at home
+   and press Shift-Idle on its pendant (the hand-held box with the E-stop).
+   The follower's force sensor only starts in Idle.
+
+   Home is the folded pose: J1 and J3 centred, the upper arm leaning back on
+   its stop, the elbow folded all the way, the follower's wrist straight.
+2. `wam teleop`. The terminal splits into panes: the leader, the follower,
+   and small ones for ROS and the gripper. Click a pane to type in it.
+3. Shift-Activate each arm when its pane asks: the leader first.
+4. In each arm's pane type `l` and Enter. **The arm moves to its start pose by
+   itself.** The follower then zeroes its force sensor, so keep the gripper
+   empty and touch nothing.
+5. At `Press [Enter] to link` press Enter in each pane. When both say
+   `Linked with remote WAM` you are teleoperating.
+
+The navigation controller:
+
+| Button | What it does |
+| --- | --- |
+| L2, L1 | close, open the gripper |
+| stick | turns the follower's J7 |
+| cross, held | zeroes the force sensor. Nothing may touch the gripper |
+| circle | the leader carries your arm: 12 N, each tap 4 N more. Hold it for off. **Only with your arm strapped in: it lifts by itself** |
+| L1 + circle, held 1 s | activates the gripper, once after its power came on. Its fingers run through their whole travel and drop what they hold |
 
 ## End a session
 
-1. `wam stop` from any terminal, or `x` in each arm's pane.
-2. Shift-Idle each arm when its program asks. The programs wait for that
-   before they exit.
-3. If one is stuck: Ctrl-C while it waits, or `wam stop --force`. A killed
+1. While still linked, open the gripper and bring the arms low, near home.
+   **An arm sinks when it goes to Idle.**
+2. `x` in each arm's pane. Or leave the panes with Ctrl-b and then d, and type
+   `wam stop`.
+3. Shift-Idle each arm when its program asks, with a hand on it. The programs
+   wait for that before they exit.
+4. If one is stuck: Ctrl-C while it waits, or `wam stop --force`. A killed
    program stops controlling its arm, so Shift-Idle or E-stop that arm first.
 
-## Commands
-
-| Command | What it does |
-| --- | --- |
-| `wam teleop` | start leader, follower and, if configured, the gripper pane |
-| `wam stop [--force]` | end the session |
-| `wam status` | what is running |
-| `wam attach` | back into the tmux session. Ctrl-b d leaves it running, Ctrl-b and an arrow changes pane, Ctrl-b z zooms one |
-| `wam pp on\|off` | position-position only on both arms, and back. Fades over 1 s |
-| `wam 4c off\|on` | the force channels off on both arms, and back |
-| `wam ft-zero` | take the force/torque sensor's zero again. Nothing may touch the gripper for a second |
-| `wam log [file ...]` | timing and link summary of the latest recording |
-| `wam gripper restart\|status` | restart the Robotiq gripper, or print its state |
-| `wam settings [leader\|follower]` | the settings the arm programs printed at their latest start |
-| `wam joytest` | show the navigation controller's buttons as they are pressed |
-| `wam cal ...`, `wam ft-cal` | calibration, see [calibration.md](calibration.md) |
+`wam` alone lists every command.
 
 ## Keys in the arm panes
 
-Type the key, then Enter.
+Type the key, then Enter. Most ask for a value and show the one in use. Values
+set this way last until the program exits; to keep one, put it in
+`wam_settings.sh`.
 
-| Key | Leader pane | Follower pane |
+The ones you need:
+
+| Key | What it does |
+| --- | --- |
+| `l` | go to the start pose, then link. Again: the force channels off; the arm still follows the other one |
+| `p` | plain position coupling on both arms, and back |
+| `c` | the force channels off on both arms, and back |
+| `z` | follower: zero the force sensor. Nothing may touch the gripper |
+| `x` | end. Then Shift-Idle the arm |
+
+For tuning:
+
+| Key | Leader | Follower |
 | --- | --- | --- |
-| `l` | go to the sync pose, then link (again: unlink) | the same; also takes the sensor's zero |
-| `c` | force channels off / on, both arms | the same |
-| `p` | position-position only on / off, both arms | the same |
-| `m` | friction and inertia shares of the cable model's feedforward, e.g. `0.5 0` | the same for its own model, e.g. `0.5 0.25` |
-| `t` | tune a position gain | tune a position gain |
-| `k` | kp and kd in contact: factor, wrist factor, kd factor | the same |
-| `g` | force gain on J1-J4 | mark a contact again when it grows |
-| `w` | wrist force gain, deadband in degrees, torque limit, damper | wrist friction model's share |
-| `h` | wrist load scaling gain, 0 to 1 | let a hit through (share; 0: off) |
-| `H` | | the hit's twist on the leader's wrist, the gripper's own stop |
-| `o`, `O` | contact transient: size and shape, least size | send contact onsets; fast trigger threshold |
-| `v`, `V` | contact vibration gain; its axial share on J6-J8, J6 friction | send the vibration, or stop |
-| `G`, `D` | feed guard thresholds; J7's damping in contact | |
-| `F` | share of J4's force channel above 2 Hz | |
-| `s` | force carrying the operator's arm, N (0: off) | |
-| `f` | J6 friction feedforward, N m | local force term (share) |
-| `i`, `a`, `A` | | gripper inertia out of the sensor's torques; record the accelerometer; inertia from the accelerometer |
-| `L` | | gripper's turning in the contact level |
+| `g` | force gain, J1-J4 | mark a contact again when it grows |
+| `w` | wrist: force gain, deadband, torque limit, damping | share of the wrist friction model |
+| `k` | stiffness and damping in contact | the same. Keep both arms alike |
+| `m` | shares of friction and inertia compensated | the same |
+| `t` | one joint's position gain (first set both factors of `k` to 1) | the same |
+| `o`, `O` | click at a touch, and its smallest size | sending touches, and the fast trigger |
+| `v`, `V` | texture: gain, and share per joint | sending the texture |
+| `h`, `H` | scaling of a carried weight | hits let through, and their twist |
+| `F` | J4's force above 2 Hz | |
+| `G`, `D` | feed guard, and J7's damping in contact | |
+| `f` | J6 friction | local force term |
+| `s` | force carrying your arm, N | |
+| `i`, `a`, `A`, `L` | | how the gripper's inertia is taken out of the sensor |
 | `j` | | the leader's J8 on top of the stick |
-| `z` | | zero the force/torque sensor |
-| `x` | exit, then Shift-Idle | exit, then Shift-Idle |
-
-Values set by key last until the program exits.
 
 ## If something goes wrong
 
@@ -80,12 +82,15 @@ Values set by key last until the program exits.
 | Buzzing, swinging, or it feels wrong | `wam pp on`. If it is violent, E-stop |
 | A steady push with nothing touching | hands off the gripper, then `wam ft-zero`. The sensor drifts |
 | A joint buzzes or creeps by itself | lower that arm's friction share with `m` |
-| A carried weight feels too heavy at the wrist | leader pane, `h` then `1` (wrist load scaling) |
+| A carried weight feels too heavy at the wrist | leader pane, `h` then `1` |
 | The follower does not find the force/torque sensor | it was not in Idle when its program started. `wam stop`, Shift-Idle it, start again |
 | "The leader is not active ... teleop stopped" | a fault, E-stop or Idle on one arm. The other arm holds. `wam stop`, then `wam teleop` |
 | An arm drops to Idle in a fast move | velocity fault. Limits: leader 4 rad/s per joint, follower 3 m/s. Restart the session |
 | A CAN interface is down | `wam teleop` brings it up and asks for the sudo password |
-| The gripper does not react | hold L2. `wam gripper status` says what it is waiting for |
+| An arm's pane finds no pucks, or never asks for Shift-Activate | is its power on, the E-stop released, the CAN cable in? `wam check` |
+| The gripper does not react | `wam gripper status` says what it is waiting for |
+| "An arm is in use" | another program runs an arm, in or out of the container. The message names it |
+| "Calibration: ..." at the start | [calibration.md](calibration.md). It is safe to look before you say yes |
 
 ## What the programs do for safety
 
@@ -101,29 +106,16 @@ Values set by key last until the program exits.
 
 ## Recordings
 
-With `RECORD=native` each arm program writes `teleop_logs/teleop_<time>_<arm>.tlog`
-from its control loop, one row per cycle: joint state, the three parts of the
-commanded torque, the reference used, the external torques, link timing and
-the sensor's readings. A slow disk drops rows instead of delaying the loop.
+With `RECORD=native` each arm program writes a file per session into
+`workspace/teleop_logs/`, for example `teleop_20261210_180416_leader.tlog`, one
+row per cycle: joint state, the three parts of the commanded torque, the
+reference used, the external torques, link timing and the sensor's readings.
 
 ```bash
-wam log
-python3 scripts/teleop_log.py teleop_logs/teleop_<time>_leader.tlog --npz out.npz
+ls -t workspace/teleop_logs                  # newest first
+wam log                                      # columns and timing of the last session
+wam log workspace/teleop_logs/teleop_20261210_180416_leader.tlog --npz leader.npz
 ```
 
-`scripts/teleop_log.py` needs only numpy. Each pane's text output is kept in
-`pane_logs/<time>_<pane>.log`.
-
-## Without the launcher
-
-```bash
-source scripts/setup_leader_wam8g.sh
-rosrun wam_teleop leader_wam8g --law u4 --wrist 127.0.0.1 5555 5554
-```
-```bash
-source scripts/setup_follower.sh
-rosrun wam_teleop follower --sync wam8g --law u4 127.0.0.1 5554 5555
-```
-
-The leader receives on the port the follower sends to, and the other way
-round. `--help` lists the options of each program.
+The last one turns a recording into a numpy file. What each pane printed is in
+`workspace/pane_logs/`.

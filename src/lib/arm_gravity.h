@@ -60,6 +60,12 @@ public:
 	// Gravity torque of every joint at q (q has at least getDof() entries).
 	template <typename V>
 	void torque(const V& q, double* tau) const {
+		torque(q, Eigen::Vector3d(0.0, 0.0, G_WORLD_Z), tau);
+	}
+
+	// The same for any gravity vector in the base frame (m/s^2).
+	template <typename V>
+	void torque(const V& q, const Eigen::Vector3d& gWorld, double* tau) const {
 		Eigen::Matrix3d Rp[MAX_DOF], Rw[MAX_DOF];
 		Eigen::Matrix3d R = Eigen::Matrix3d::Identity();
 		for (int j = 0; j < dof; ++j) {
@@ -72,7 +78,6 @@ public:
 			R = R * Rp[j];
 			Rw[j] = R;
 		}
-		const Eigen::Vector3d gWorld(0.0, 0.0, G_WORLD_Z);
 		Eigen::Vector3d tNext = Eigen::Vector3d::Zero();
 		for (int j = dof - 1; j >= 0; --j) {
 			const Eigen::Vector3d g = Rw[j].transpose() * gWorld;
@@ -83,6 +88,23 @@ public:
 			tau[j] = (Rp[j] * t)[2];
 			tNext = t;
 		}
+	}
+
+	/* What a base that is not level adds on J1-J4. Tipped by the small angles
+	 * tiltX and tiltY (rad), the base sees a horizontal part of gravity; its
+	 * torque is linear in the two angles. As the identification defines them
+	 * (ident/: tilt_x goes with gravity (0, 9.805, 0), tilt_y with
+	 * (-9.805, 0, 0) in the base frame). J1's gravity torque is 0 on a level
+	 * base, so this is the only gravity term J1 has. */
+	template <typename V>
+	Eigen::Matrix<double, 4, 1> tiltTorque(const V& q, double tiltX, double tiltY) const {
+		double t[MAX_DOF];
+		torque(q, Eigen::Vector3d(G_WORLD_Z * tiltY, -G_WORLD_Z * tiltX, 0.0), t);
+		Eigen::Matrix<double, 4, 1> out;
+		for (int j = 0; j < 4; ++j) {
+			out[j] = j < dof ? t[j] : 0.0;
+		}
+		return out;
 	}
 
 	/* g(q) - g(q with joints first.. at ref) on J1-J4: the wrist's gravity

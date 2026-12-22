@@ -1,0 +1,23 @@
+# The container `wam` uses. ./install.sh builds and starts it.
+name: ${WAM_CONTAINER:-wam_teleop}
+services:
+  wam:
+    container_name: ${WAM_CONTAINER:-wam_teleop}
+    image: wam-teleop:noetic
+    build:
+      context: ..
+      dockerfile: install/Dockerfile
+      network: host
+    init: true
+    network_mode: host        # the CAN interfaces are the computer's
+    privileged: true          # the CAN card, the gripper's serial port, the controller
+    ulimits:                  # real-time priority and locked memory for the control loops
+      rtprio: 95
+      memlock: { soft: -1, hard: -1 }
+    volumes:
+      - ../workspace:/home/user/wam_ros
+      - ..:/home/user/wam_ros/wam_ws/src/wam_teleop
+      - ../workspace/opt/leader:/opt/barrett-canopen
+      - ../workspace/opt/follower:/opt/barrett
+      - /dev:/dev
+      - /etc/localtime:/etc/localtime:ro

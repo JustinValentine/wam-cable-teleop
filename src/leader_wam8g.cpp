@@ -51,7 +51,7 @@
 
 #include "lib/background_state_publisher.h"
 #include "lib/cable_drive_dynamics.h"
-#include "lib/cable_params_wam8g.h"
+#include "lib/cable_params_leader.h"
 #include "lib/clean_exit.h"
 #include "lib/cpu_latency.h"
 #include "lib/teleop_mode.h"
@@ -207,8 +207,8 @@ void printUsage() {
 			"  --j6-friction  J6's friction feedforward in Nm (0 to 2), default 0 (off);\n"
 			"           wam8g_j6_friction measures J6's friction, 'f' changes it live\n"
 			"  --model  the dynamics model of the external-torque estimate and the feedforward:\n"
-			"           legacy (lib/leader_beta_wam8g.h, default) or cable (the cable-drive model,\n"
-			"           lib/cable_params_wam8g.h from ident/)\n"
+			"           legacy (lib/leader_dynamics.h, default) or cable (the cable-drive model,\n"
+			"           lib/cable_params_leader.h, from `wam cal model leader`)\n"
 			"  --ff-friction  with --model cable: the share (0 to 1) of the cable friction in the\n"
 			"           feedforward, default 0 (the estimate always uses all of it); 'm' changes it live\n"
 			"  --ff-friction-rest  with it: the share on a joint that is nearly still (under 20 mrad/s;\n"
@@ -234,7 +234,7 @@ void printUsage() {
 			"           The third number of 'w' changes it live\n"
 			"  --wrist-damping  with --wrist-force: each wrist joint is also damped above 5 Hz, by this many Nm s/rad\n"
 			"           per unit of its gain (0 to 1, default 0.5; 0: off), 1 Nm at most: without it the channel\n"
-			"           returns the gripper's own inertia late and the wrist swings at 10 Hz (seen at gain 0.5).\n"
+			"           returns the gripper's own inertia late and the wrist swings at 10 Hz (2026-11-24, gain 0.5).\n"
 			"           The fourth number of 'w' changes it live\n"
 			"  --wrist-vibration  with --wrist and the follower's --vibration: what the follower's sensor reads above\n"
 			"           80 Hz (a contact's first instants, a slide, a contact that grows) is played on J6-J8 as it\n"
@@ -251,7 +251,7 @@ void printUsage() {
 			"           Default 0,0.5,0: J7, the joint the wrist's channel feeds. 'D' changes J7's live\n"
 			"  --feed-damping-most  the most the guard damps J6, J7, J8, Nm s/rad (0 to 1; 0: that joint is never damped,\n"
 			"           its channel is held back at once). Default 0.4,0.5,0: more than a wrist joint's own loop takes\n"
-			"           rings it at 50-65 Hz (J8 at 0.7, J7 at 0.94). 1,1,1: no joint held below the bound. The numbers\n"
+			"           rings it at 50-65 Hz (J8 at 0.7, J7 at 0.94 on 2026-11-26). 1,1,1: as until then. The numbers\n"
 			"           after J7's floor in 'D' change them live. A floor is held to its joint's most\n"
 			"  --feed-guard  ... and if the swing still grows: the channel's part faster than 0.3 Hz is held back on that\n"
 			"           joint (to 0.3, or 0.2 on the wrist, at the least) and comes back by itself; a steady force is\n"
@@ -673,8 +673,8 @@ void printSettings(const Options& o) {
 	printf("wam8g dynamics fit (lib/leader_beta_wam8g.h): %s\n",
 			LEADER_BETA_WAM8G_FITTED ? "yes" : "not yet (the follower is sent zero external torque)");
 	if (o.cableModel) {
-		printf("Model: cable (lib/cable_params_wam8g.h); feedforward shares: friction %.2f, inertia %.2f;\n"
-				"       wrist gravity correction %s\n", o.ffFriction, o.ffInertia, o.wristGravity ? "on" : "off");
+		printf("Model: cable (lib/cable_params_leader.h: %s); feedforward shares: friction %.2f, inertia %.2f;\n"
+				"       wrist gravity correction %s\n", cable_params_leader::source(), o.ffFriction, o.ffInertia, o.wristGravity ? "on" : "off");
 		if (o.ffFrictionRest >= 0.0 && o.ffFrictionRest < o.ffFriction) {
 			printf("       friction share %.2f on a joint that is nearly still (under %.0f mrad/s), %.2f from %.0f mrad/s\n",
 					o.ffFrictionRest, 1e3 * cable_model::REST_SPEED, o.ffFriction, 1e3 * cable_model::MOVING_SPEED);
@@ -1104,21 +1104,23 @@ int wam_main(int argc, char** argv, ProductManager& pm, systems::Wam<DOF>& wam) 
 	arm_gravity::Model armGravity;
 	std::unique_ptr<CableDriveDynamics<DOF> > cable;
 	if (o.cableModel) {
-		if (o.wristGravity && !armGravity.load(pm.getConfig().lookup("wam8g"), PROGRAM)) {
-			printf("%s: continuing without the wrist gravity correction.\n", PROGRAM);
+		// Loaded even with --no-wrist-gravity: the model's base tilt (2026-12-09) uses it.
+		if (!armGravity.load(pm.getConfig().lookup("wam8g"), PROGRAM)) {
+			printf("%s: continuing without the wrist gravity correction and the base tilt.\n", PROGRAM);
 		}
 		const bool useGravity = o.wristGravity && armGravity.getDof() == (int) DOF;
-		cable.reset(new CableDriveDynamics<DOF>(em, cable_params_wam8g::params(), useGravity ? &armGravity : NULL, 4,
+		cable.reset(new CableDriveDynamics<DOF>(em, cable_params_leader::params(), useGravity ? &armGravity : NULL, 4,
 				o.ffInertia, o.ffFriction));
 		cable->setFeedforwardRest(o.ffFrictionRest);
 		cable->setFeedforwardContact(o.ffFrictionContact);
+		cable->setTiltGravity(armGravity.getDof() == (int) DOF ? &armGravity : NULL);
 		leader.setContactOutput(cable->contactLevelInput());  // --ff-friction-contact: the level it follows
 		systems::connect(wam.jpOutput, cable->jpInput);
 		systems::connect(wam.jvOutput, cable->jvInput);
 		systems::connect(jaFilter.output, cable->jaInput);
 		systems::forceConnect(cable->modelOutput, dynamicExternalTorque.wamDynamicsIn);
 		systems::forceConnect(cable->feedforwardOutput, leader.wamDynIn);
-		printf("Model: cable; wrist gravity correction %s.\n", useGravity ? "on" : "off");
+		printf("Model: cable; wrist gravity correction %s; base tilt %s.\n", useGravity ? "on" : "off", cable->hasTilt() ? "on" : "off");
 	}
 
 	// --estimator matched: the commanded torque and the model's other terms

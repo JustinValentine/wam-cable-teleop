@@ -1,0 +1,49 @@
+A sensor-only puck whose encoder has no magnet: read a constant position from it.
+
+The leader's J5 puck has had no magnet behind it since 9 December 2026. Its encoder then counts noise, the
+safety board rejects the position, and the arm never leaves Idle. Not yet in libbarrett-canopen itself.
+
+diff --git a/src/bus/canopen.cpp b/src/bus/canopen.cpp
+index a335eda..4bd8226 100644
+--- a/src/bus/canopen.cpp
++++ b/src/bus/canopen.cpp
+@@ -221,9 +221,19 @@ void CANopen::sdoDownload(const CommunicationsBus& bus, int node,
+ 	}
+ }
+ 
++// A sensor-only puck without a magnet behind its encoder counts noise in 0x6064.
++// The safety board rejects positions beyond 2^20 counts, so the arm would never
++// leave Idle. A sensor-only puck therefore sends its position demand value, which
++// stays at 0 on a drive that is never enabled: the joint always reads the position
++// it was zeroed at.
++namespace { const int OD_SENSOR_POSITION = 0x6062; }
++
+ int CANopen::sdoUpload(const CommunicationsBus& bus, int node,
+ 		int index, int sub, int* value, double timeout_s)
+ {
++	if (index == OD_POSITION  &&  sub == 0  &&  isSensorOnly(bus, node)) {
++		index = OD_SENSOR_POSITION;
++	}
+ 	unsigned char req[8], reply[8];
+ 	req[0] = SDO_CCS_UPLOAD;
+ 	req[1] = index & 0xFF;
+@@ -383,6 +393,9 @@ bool keptCounting(const CommunicationsBus& bus, int node, int raw0, int mech0, s
+ 		*why = text;
+ 		return false;
+ 	}
++	if (CANopen::isSensorOnly(bus, node)) {
++		return true;  // its position is a constant (OD_SENSOR_POSITION): no encoder to compare with
++	}
+ 	const int before = readOrThrow(bus, node, CANopen::OD_POSITION, 0);
+ 	const int mech = readOrThrow(bus, node, CANopen::OD_RAW_POSITION, 1);
+ 	const int after = readOrThrow(bus, node, CANopen::OD_POSITION, 0);
+@@ -567,7 +580,8 @@ void configureFeedback(const CommunicationsBus& bus, int node)
+ 	// TPDO1: position actual value, sent on every SYNC
+ 	CANopen::sdoDownload(bus, node, 0x1800, 1, PDO_COB_INVALID | (CANopen::COB_TPDO1_BASE + node), 4);
+ 	CANopen::sdoDownload(bus, node, 0x1A00, 0, 0, 1);
+-	CANopen::sdoDownload(bus, node, 0x1A00, 1, 0x60640020, 4);
++	CANopen::sdoDownload(bus, node, 0x1A00, 1,
++			CANopen::isSensorOnly(bus, node) ? ((OD_SENSOR_POSITION << 16) | 0x20) : 0x60640020, 4);
+ 	CANopen::sdoDownload(bus, node, 0x1A00, 0, 1, 1);
+ 	CANopen::sdoDownload(bus, node, 0x1800, 2, 0, 1);  // every SYNC
+ 	CANopen::sdoDownload(bus, node, 0x1800, 1, CANopen::COB_TPDO1_BASE + node, 4);

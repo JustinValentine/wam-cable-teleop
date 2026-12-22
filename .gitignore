@@ -1,6 +1,14 @@
-data/
-# the C++ tests' vectors (python -m cable_ident testvectors)
-!test/data/
+# made by install.sh and wam build
+workspace/libraries/
+workspace/opt/
+workspace/wam_ws/
+
+# recordings and logs
+workspace/excitation/
+workspace/teleop_logs/
+workspace/pane_logs/
+workspace/calibration_logs/
+/data/
 
 # ident/: build products and caches of the identification tool
 ident/cable_ident/_regressor.so
@@ -10,3 +18,6 @@ ident/**/__pycache__/
 # Python
 __pycache__/
 *.pyc
+
+# the older calibrations Barrett's programs keep beside the new one
+*.conf.[0-9]*

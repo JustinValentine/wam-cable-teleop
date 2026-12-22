@@ -29,7 +29,7 @@
 #include "contact_gains.h"
 #include "ft_systems.h"
 #include "cable_drive_dynamics.h"
-#include "cable_params_slax_20261112.h"
+#include "models/cable_params_slax_20261112.h"
 
 using namespace barrett;
 

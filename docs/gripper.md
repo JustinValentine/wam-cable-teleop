@@ -12,15 +12,18 @@ pane.
 
 | Controller | Gripper |
 | --- | --- |
-| L2 + stick up / down | closes / opens, faster with more stick. Let go and it holds |
-| L2 + cross | opens fully |
-| L2 + circle, held 1 s | restarts the gripper |
+| L2 / L1 | closes / opens. Let go and it holds |
+| L1 + cross | opens fully |
+| L1 + circle, held 1 s | restarts the gripper |
 | off or out of range | the gripper stops after 0.5 s and keeps its grip |
+
+Without `triggers:=true` in `GRIPPER_ARGS` (when the follower's J7 is not on the
+stick) it is L2 + stick up or down, L2 + cross and L2 + circle.
 
 The gripper takes positions, not velocities. The stick moves a target opening,
 which never gets more than `lead` ahead of the measured opening. Closed on an
 object the request therefore stays a little beyond the contact, the gripper
-keeps its force on, and it opens at once when the stick goes down.
+keeps its force on, and it opens at once when you ask for it.
 
 Settings: `GRIPPER`, `GRIPPER_PORT` and `GRIPPER_ARGS` in `wam_settings.sh`;
 speeds, force, lead, buttons and the Modbus address in
@@ -28,7 +31,7 @@ speeds, force, lead, buttons and the Modbus address in
 
 ### Restarting it
 
-Hold L2 + circle for a second, run `wam gripper restart`, or call
+Hold L1 + circle for a second, run `wam gripper restart`, or call
 `rosservice call /robotiq_teleop/restart`. The node closes and opens the
 serial port, resets the gripper, activates it and waits until it is ready.
 
@@ -54,12 +57,10 @@ Launch arguments: `auto_activate:=true` activates the gripper at start,
 
 ### Setup
 
-1. Power the gripper and plug in its RS-485 adapter. Put the adapter's name
-   from `/dev/serial/by-id/` in `GRIPPER_PORT`; `/dev/ttyUSB0` can change
+1. Power the gripper and plug in its RS-485 adapter. Put the adapter's full
+   path from `/dev/serial/by-id/` in `GRIPPER_PORT`; `/dev/ttyUSB0` can change
    when it is plugged in again.
-2. Install libgripper's branch `robotiq` and rebuild. CMake prints
-   `robotiq_teleop: built`.
-3. `GRIPPER=robotiq` and `HAND_CONTROLLER=no` in `wam_settings.sh`.
+2. `GRIPPER=robotiq` and `HAND_CONTROLLER=no` in `wam_settings.sh`.
 
 Without the arms:
 
@@ -74,6 +75,7 @@ Do not run another program on the same serial port at the same time.
 `robotiq_teleop_tests` runs the node's logic in simulated time.
 `test/robotiq_e2e.sh` runs the real node and launch file against
 `test/robotiq_sim.py`, a simulated gripper on a pseudo-terminal.
+`test/launcher_check.sh` does the same through the launcher.
 `python3 test/robotiq_sim.py --link /tmp/robotiq_sim` alone gives a gripper to
 try the node against.
 
@@ -94,8 +96,7 @@ A spread step opens the fingers first, so the hand lets go.
 
 ## The controller
 
-With the udev rule `99-nav_controller.rules` installed, the controller on
-Bluetooth appears as `/dev/nav_controller`. `/dev/input/js0` works on a USB
+`install.sh` gives the controller a fixed name, `/dev/nav_controller`. `/dev/input/js0` works on a USB
 cable as well.
 `joy_dev:=...` in `GRIPPER_ARGS` selects the device. `wam joytest` shows the
 buttons as they are pressed.

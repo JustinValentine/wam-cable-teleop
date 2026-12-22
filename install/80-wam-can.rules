@@ -1,0 +1,2 @@
+# PEAK CAN interfaces come up at 1 Mbit/s by themselves, at start-up or when plugged in.
+ACTION=="add", SUBSYSTEM=="net", KERNEL=="can*", DRIVERS=="peak_usb|peak_pci|peak_pciefd", RUN+="/usr/bin/systemd-run --no-block /usr/local/sbin/wam_can_up %k"

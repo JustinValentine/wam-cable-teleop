@@ -4,14 +4,14 @@ for `follower --ft wrist|arm|all --ft-tool FILE` (lib/ft_core.h).
 
   ft_tool_cal.py RECORDING_follower.tlog [-o ft_tool.conf] [--origin-z METRES] [--j7-window RAD]
 
-The recording: `follower --ft-cal --record ...` (`wam ft-cal`: the arm turns the gripper through
+The recording: `follower --ft-cal --record ...` (`wam cal gripper`: the arm turns the gripper through
 its poses by itself), or `follower --ft log --record ...` (any teleop mode) with NOTHING touching
 the gripper, while the wrist is turned through its range, pausing a second or two in each pose
 (about a minute in all). The gripper should be as it will be used (a BarrettHand: in its fist).
 Only the moments at rest are used.
 
 --j7-window RAD fits only the moments with J7 within RAD of the angle it rests at most (the
-teleop's sync angle in a `wam ft-cal` run). Whatever crosses J7 to the gripper or the sensor (a
+teleop's sync angle in a `wam cal gripper` run). Whatever crosses J7 to the gripper or the sensor (a
 cable) loads the sensor as J7 turns, which is no part of the gripper's weight: on one arm,
 5 N with J7 one radian beyond the sync angle. The other moments at rest are then compared with
 the fit, which shows that load. After the fit a table lists every pause (pose, what the fit

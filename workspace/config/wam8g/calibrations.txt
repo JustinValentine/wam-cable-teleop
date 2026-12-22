@@ -1,0 +1,5 @@
+# When this arm was calibrated. `wam cal` adds a line each time; the last line of a kind is
+# the one in use. Date, time, what, first 8 characters of the file's SHA-1, file.
+2026-12-09 18:56  zero     a8906ec3  zerocal.conf
+2026-12-09 19:06  gravity  38673e61  gravitycal.conf
+2026-12-10 09:57  model    f6a37bfd  leader_20261210_0957.json

@@ -32,13 +32,19 @@ JOINT_DELTAS = tuple(d / 28.25 for d in MOTOR_DELTAS)
 
 
 def _lib():
-    if not os.path.exists(_SO) or os.path.getmtime(_SO) < os.path.getmtime(REGRESSOR_H):
-        src = os.path.join(HERE, '_regressor.cpp')
-        with open(src, 'w') as f:
-            f.write('#include "%s"\n' % REGRESSOR_H)
-            f.write('extern "C" void batch_W(int n, const double* q, const double* dq, const double* ddq, double* W) {\n'
-                    '  for (int k = 0; k < n; ++k) calculate_W(q + 4*k, dq + 4*k, ddq + 4*k, W + 120*k);\n}\n')
-        subprocess.check_call(['g++', '-O2', '-shared', '-fPIC', '-I/usr/include/eigen3', '-o', _SO, src])
+    """The regressor as a shared library, compiled when it is missing, old or from another computer."""
+    if os.path.exists(_SO) and os.path.getmtime(_SO) >= os.path.getmtime(REGRESSOR_H):
+        try:
+            return ctypes.CDLL(_SO)
+        except OSError:
+            os.remove(_SO)
+    src = os.path.join(HERE, '_regressor.cpp')
+    with open(src, 'w') as f:
+        f.write('#include "%s"\n' % REGRESSOR_H)
+        f.write('extern "C" void batch_W(int n, const double* q, const double* dq, const double* ddq, double* W) {\n'
+                '  for (int k = 0; k < n; ++k) calculate_W(q + 4*k, dq + 4*k, ddq + 4*k, W + 120*k);\n}\n')
+    subprocess.check_call(['g++', '-std=c++14', '-O2', '-shared', '-fPIC', '-I/opt/homebrew/include', '-I/usr/local/include',
+                           '-I/opt/homebrew/include/eigen3', '-I/usr/include/eigen3', '-o', _SO, src])
     return ctypes.CDLL(_SO)
 
 

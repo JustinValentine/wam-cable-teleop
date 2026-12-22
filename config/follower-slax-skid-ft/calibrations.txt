@@ -1,0 +1,7 @@
+# When this arm was calibrated. `wam cal` adds a line each time; the last line of a kind is
+# the one in use. Date, time, what, first 8 characters of the file's SHA-1, file.
+2026-12-06 15:52  tension  --------  tension_20261206_214630.log  joints 1 2 3 4; the log ends before "Complete"
+2026-12-06 16:06  zero     163acd71  zerocal.conf
+2026-12-06 16:25  gravity  b3e9af54  gravitycal.conf
+2026-12-06 16:59  gripper  6a489d1c  ft_tool.conf
+2026-12-07 14:25  model    d6d07520  follower_20261207_1425.json

@@ -55,8 +55,8 @@
 #include "lib/teleop_recorder.h"
 #include "lib/live_view.h"
 #include "lib/cable_drive_dynamics.h"
-// The same arm's cable-drive model (--model cable).
-#include "lib/cable_params_slax_20261112.h"
+// The cable-drive model of --model cable, written by `wam cal model follower`.
+#include "lib/cable_params_follower.h"
 #include "lib/dynamic_external_torque.h"
 #include "lib/teleop_law.h"
 #include "lib/wam8g_teleop.h"
@@ -138,7 +138,7 @@ void printUsage(const std::string& programName, const std::string& remoteHost, i
     std::cout << "       --no-spread-poses: with --hand, the grasp only; the spread stays at 0%." << std::endl;
     std::cout << "       --model: the dynamics model of the external-torque estimate and the feedforward:" << std::endl;
     std::cout << "           legacy (lib/follower_dynamics.h, default) or cable (the cable-drive model," << std::endl;
-    std::cout << "           lib/cable_params_slax_20261112.h from ident/)." << std::endl;
+    std::cout << "           lib/cable_params_follower.h, from `wam cal model follower`)." << std::endl;
     std::cout << "       --ff-friction, --ff-inertia: with --model cable, the feedforward's shares (0 to 1) of" << std::endl;
     std::cout << "           the cable friction (default 0) and of the inertial torque (default 0.25, as legacy);" << std::endl;
     std::cout << "           the estimate always uses all of both. 'm' changes them live." << std::endl;
@@ -160,7 +160,7 @@ void printUsage(const std::string& programName, const std::string& remoteHost, i
     std::cout << "           without it the gripper's own weight would reach the leader as the wrist turns." << std::endl;
     std::cout << "       --ft-cal: no teleop: the arm goes to the sync pose and turns the gripper through its" << std::endl;
     std::cout << "           calibration poses by itself (lib/ft_cal_poses.h), recording the sensor (--record)" << std::endl;
-    std::cout << "           for scripts/ft_tool_cal.py; `wam ft-cal` runs both." << std::endl;
+    std::cout << "           for scripts/ft_tool_cal.py; `wam cal gripper` runs both." << std::endl;
     std::cout << "       --ft-filter: the low-pass on the measured wrench in Hz (0: off), default 40." << std::endl;
     std::cout << "       --ft-inertia: take the gripper's own inertial reaction out of the sensor's torques (lib/ft_core.h," << std::endl;
     std::cout << "           ToolInertia): the sensor sits before the gripper and reads it as a push whenever the arm" << std::endl;
@@ -236,7 +236,7 @@ void printUsage(const std::string& programName, const std::string& remoteHost, i
     std::cout << "           The third number of 'A' changes it live." << std::endl;
     std::cout << "       --ft-turning-wrist p: the part (0 to 1) of that share on the wrist's own torques, J5 to J7's. 0, the default:" << std::endl;
     std::cout << "           the term is for the arm; on the wrist it is late and feeds a swing of the leader's J7 against" << std::endl;
-    std::cout << "           something held. 1: the whole share, as it first ran. The fourth number of 'A' changes it live." << std::endl;
+    std::cout << "           something held. 1: as it ran on 2026-11-24 and 25. The fourth number of 'A' changes it live." << std::endl;
     std::cout << "       --wrist-friction: a friction feedforward on this arm's J5-J7 in Nm (0 to 0.5), one value or" << std::endl;
     std::cout << "           three comma-separated, in the direction the leader's wrist turns; default 0 (off)." << std::endl;
     std::cout << "       --wrist-friction-model: a share (0 to 0.8) of the wrist's friction as modelled at its three" << std::endl;
@@ -1291,13 +1291,15 @@ template <size_t DOF> int wam_main(int argc, char **argv, ProductManager &pm, sy
     arm_gravity::Model armGravity;
     std::unique_ptr<CableDriveDynamics<DOF> > cable;
     if (options.cableModel) {
-        if (options.wristGravity && !armGravity.load(pm.getConfig().lookup(pm.getWamDefaultConfigPath()), "follower")) {
-            printf("follower: continuing without the wrist gravity correction.\n");
+        // The calibrated gravity model: for the wrist correction and for the base's tilt.
+        if (!armGravity.load(pm.getConfig().lookup(pm.getWamDefaultConfigPath()), "follower")) {
+            printf("follower: continuing without the wrist gravity correction and the base tilt.\n");
         }
         const bool useGravity = options.wristGravity && armGravity.getDof() == (int) DOF;
-        cable.reset(new CableDriveDynamics<DOF>(pm.getExecutionManager(), cable_params_slax_20261112::params(),
+        cable.reset(new CableDriveDynamics<DOF>(pm.getExecutionManager(), cable_params_follower::params(),
                                                 useGravity ? &armGravity : NULL, 4, options.ffInertia,
                                                 options.ffFriction));
+        cable->setTiltGravity(armGravity.getDof() == (int) DOF ? &armGravity : NULL);
         cable->setFeedforwardRest(options.ffFrictionRest);
         cable->setFeedforwardContact(options.ffFrictionContact);
         follower.setContactOutput(cable->contactLevelInput());  // --ff-friction-contact: the level it follows
@@ -1306,8 +1308,9 @@ template <size_t DOF> int wam_main(int argc, char **argv, ProductManager &pm, sy
         systems::connect(jaFilter.output, cable->jaInput);
         systems::forceConnect(cable->modelOutput, dynamicExternalTorque.wamDynamicsIn);
         systems::forceConnect(cable->feedforwardOutput, follower.wamDynIn);
-        printf("Model: cable (lib/cable_params_slax_20261112.h); feedforward shares: friction %.2f, inertia %.2f;\n"
-               "       wrist gravity correction %s.\n", options.ffFriction, options.ffInertia, useGravity ? "on" : "off");
+        printf("Model: cable (lib/cable_params_follower.h: %s); feedforward shares: friction %.2f, inertia %.2f;\n"
+               "       wrist gravity correction %s; base tilt %.2f, %.2f deg about x, y%s.\n", cable_params_follower::source(), options.ffFriction, options.ffInertia, useGravity ? "on" : "off",
+               cable->getTiltX() * 180.0 / M_PI, cable->getTiltY() * 180.0 / M_PI, cable->hasTilt() ? "" : " (NOT applied)");
         if (options.ffFrictionRest >= 0.0 && options.ffFrictionRest < options.ffFriction) {
             printf("       friction share %.2f on a joint that is nearly still (under %.0f mrad/s), %.2f from %.0f mrad/s.\n",
                    options.ffFrictionRest, 1e3 * cable_model::REST_SPEED, options.ffFriction, 1e3 * cable_model::MOVING_SPEED);
@@ -1317,7 +1320,7 @@ template <size_t DOF> int wam_main(int argc, char **argv, ProductManager &pm, sy
                    options.ffFrictionContact);
         }
     } else {
-        printf("Model: legacy (lib/follower_beta_slax_20261112.h).\n");
+        printf("Model: legacy (lib/follower_beta_slax_20261112.h: slax, F/T sensor, gripper and calibration of 2026-11-12; its own excitation runs).\n");
     }
 
     // --estimator matched: the commanded torque and the model's other terms
@@ -1675,7 +1678,7 @@ template <size_t DOF> int wam_main(int argc, char **argv, ProductManager &pm, sy
     // --ft-cal: no teleop. The arm goes to the sync pose and turns the gripper
     // through the directions of gravity by itself (lib/ft_cal_poses.h), holding
     // still in each pose, while --record writes the sensor's raw readings; then
-    // it comes back to where it started. scripts/ft_tool_cal.py (`wam ft-cal`)
+    // it comes back to where it started. scripts/ft_tool_cal.py (`wam cal gripper`)
     // fits the gripper from that recording: nothing can have touched it.
     int ftCalResult = 0;  // the program's exit code: 3 if the run did not finish
     if (options.ftCal && DOF == 7) {

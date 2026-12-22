@@ -61,7 +61,9 @@ public:
 		  modelOutput(this, &modelValue), feedforwardOutput(this, &ffValue),
 		  staticOutput(this, &staticValue), estimatorInertiaOutput(this, &inertiaValue), model(params),
 		  gravity(gravity), wristFirst(wristFirst), ffInertia(ffInertia), ffFriction(ffFriction), ffFrictionRest(-1.0),
-		  ffFrictionContact(1.0), contactLevel(0.0) {
+		  ffFrictionContact(1.0), contactLevel(0.0), tiltGravity(NULL) {
+		tilt[0] = params.tilt[0];
+		tilt[1] = params.tilt[1];
 		for (int i = 0; i < arm_gravity::MAX_DOF; ++i) {
 			wristRef[i] = 0.0;
 		}
@@ -85,6 +87,7 @@ public:
 		terms.viscous.setZero();
 		terms.offset.setZero();
 		terms.wrist.setZero();
+		terms.tilt.setZero();
 		if (em != NULL) {
 			em->startManaging(*this);
 		}
@@ -123,9 +126,23 @@ public:
 	// cycle later. Never written: 0, free motion.
 	std::atomic<double>* contactLevelInput() { return &contactLevel; }
 
+	/* The base's tilt (the parameters' tilt, cable_model::Params) is a gravity
+	 * term: it needs the arm's calibrated gravity model, whether or not the
+	 * wrist correction is used. Not called, NULL, or a model of another arm
+	 * size: no tilt term. It goes into the estimate and the feedforward alike. */
+	void setTiltGravity(const arm_gravity::Model* model) {
+		BARRETT_SCOPED_LOCK(this->getEmMutex());
+		tiltGravity = model;
+	}
+	bool hasTilt() const {
+		return tiltGravity != NULL && tiltGravity->getDof() == (int) DOF && (tilt[0] != 0.0 || tilt[1] != 0.0);
+	}
+	double getTiltX() const { return tilt[0]; }
+	double getTiltY() const { return tilt[1]; }
+
 	// The last cycle's terms (J1-J4, Nm), for logging.
 	struct Terms {
-		cable_model::Vec4 gravityCoriolis, inertia, hysteresis, hysteresisFeedforward, viscous, offset, wrist;
+		cable_model::Vec4 gravityCoriolis, inertia, hysteresis, hysteresisFeedforward, viscous, offset, wrist, tilt;
 	};
 	Terms getTerms() const {
 		BARRETT_SCOPED_LOCK(this->getEmMutex());
@@ -153,7 +170,11 @@ protected:
 		if (gravity != NULL && gravity->getDof() == (int) DOF) {
 			dg = gravity->wristCorrection(jp, wristFirst, wristRef);
 		}
-		const cable_model::Vec4 m = model.full() + dg;
+		cable_model::Vec4 tg = cable_model::Vec4::Zero();
+		if (hasTilt()) {
+			tg = tiltGravity->tiltTorque(jp, tilt[0], tilt[1]);
+		}
+		const cable_model::Vec4 m = model.full() + dg + tg;
 		cable_model::Vec4 friction;
 		const double level = contactFade.step(contactLevel.load(std::memory_order_relaxed), period);
 		// A joint that stands still: its feedforward's friction elements relax (cable_model::Model::relaxFeedforward).
@@ -176,8 +197,8 @@ protected:
 			friction[i] = frictionShare[i] * model.hysteresisFeedforward()[i];
 		}
 		const cable_model::Vec4 f = model.gravityCoriolis() + ffInertia * model.inertia() + friction +
-		                            model.viscousFriction() + model.offset() + dg;
-		const cable_model::Vec4 n = model.withoutInertia() + dg;
+		                            model.viscousFriction() + model.offset() + dg + tg;
+		const cable_model::Vec4 n = model.withoutInertia() + dg + tg;
 		cable_model::Vec4 mEst = cable_model::Vec4::Zero();
 		if (jaEstimatorInput.valueDefined()) {
 			const ja_type& jaEst = jaEstimatorInput.getValue();
@@ -202,6 +223,7 @@ protected:
 		terms.viscous = model.viscousFriction();
 		terms.offset = model.offset();
 		terms.wrist = dg;
+		terms.tilt = tg;
 		modelValue->setData(&full);
 		ffValue->setData(&ff);
 		staticValue->setData(&staticTorque);
@@ -218,6 +240,8 @@ private:
 	double ffFrictionContact; // setFeedforwardContact()
 	std::atomic<double> contactLevel;     // contactLevelInput()
 	cable_model::ContactFade contactFade; // ... as applied
+	const arm_gravity::Model* tiltGravity; // setTiltGravity()
+	double tilt[2];           // rad, from the parameters
 	double period;
 	double speed[4];          // rad/s, each joint's, low-passed
 	double speedGain;

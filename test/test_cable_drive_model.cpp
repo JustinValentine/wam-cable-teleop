@@ -18,9 +18,10 @@
 #include <vector>
 
 #include "cable_drive_model.h"
-#include "cable_params_slax_20261112.h"
-#include "cable_params_wam8g.h"
-#include "cable_params_zeus_hand.h"
+#include "models/cable_params_slax_20261112.h"
+#include "models/cable_params_slax_20261207.h"
+#include "models/cable_params_wam8g.h"
+#include "models/cable_params_zeus_hand.h"
 
 #ifndef TEST_DATA_DIR
 #define TEST_DATA_DIR "test/data"
@@ -233,13 +234,17 @@ static void relaxes(const char* name, const cable_model::Params& p) {
 		moved = std::max(moved, std::fabs(m.hysteresis()[j] - h[j]));
 	}
 	CHECK(left < 0.02 && moved == 0.0, "%s: 2 s still: the feedforward's friction down to %.3f of it, the estimate's unchanged", name, left);
-	for (int n = 0; n < 500; ++n) {  // on the same way, 20 mrad in 1 s
+	// On the same way, 40 mrad in 2 s. Motor 3 turns least, 0.29 rad (J2 and J3 pull it opposite ways), and
+	// that is still more than its longest element's slip of 0.26 rad: every element is at its limit again.
+	for (int n = 0; n < 1000; ++n) {
 		q[0] += 0.02 * dt; q[1] -= 0.0067 * dt; q[2] += 0.02 * dt; q[3] += 0.0133 * dt;
 		m.update(q, zero, zero);
 	}
 	double back = 0.0;
-	for (int j = 0; j < 4; ++j) back = std::max(back, std::fabs(m.hysteresis()[j] - m.hysteresisFeedforward()[j]) / std::max(std::fabs(h[j]), 1e-9));
-	CHECK(back < 0.05, "%s: 20 mrad on, slowly: the feedforward's friction back within %.3f of the estimate's", name, back);
+	for (int j = 0; j < 4; ++j) {
+		back = std::max(back, std::fabs(m.hysteresis()[j] - m.hysteresisFeedforward()[j]));
+	}
+	CHECK(back < 1e-9, "%s: 40 mrad on, slowly: the feedforward's friction is the estimate's again (%.1e Nm apart)", name, back);
 	const bool onlyJ4[4] = {false, false, false, true};
 	const cable_model::Vec4 f0 = m.hysteresisFeedforward();
 	for (int n = 0; n < 1000; ++n) {
@@ -256,18 +261,26 @@ int main() {
 	contactShares();
 	const cable_model::Params pl = cable_params_wam8g::params();
 	const cable_model::Params pf = cable_params_zeus_hand::params();
-	const cable_model::Params ps = cable_params_slax_20261112::params();  // what follower --model cable loads
+	const cable_model::Params ps = cable_params_slax_20261112::params();
+	const cable_model::Params pn = cable_params_slax_20261207::params();  // what follower --model cable loads
 	agreesWithPython("leader", pl);
 	agreesWithPython("follower", pf);
 	agreesWithPython("slax", ps);
+	agreesWithPython("slax_20261207", pn);
+	CHECK(pf.tilt[0] == 0.0 && pf.tilt[1] == 0.0 && ps.tilt[0] == 0.0, "a parameter header without a tilt: 0%s", "");
+	CHECK(pn.tilt[0] != 0.0 && pn.tilt[1] != 0.0, "the 2026-12-07 header has the base tilt%s", "");
+	CHECK(pl.tilt[0] != 0.0 && pl.tilt[1] != 0.0, "the leader's 2026-12-09 header has the base tilt%s", "");
 	countToggle("leader", pl);
 	countToggle("follower", pf);
 	countToggle("slax", ps);
+	countToggle("slax_20261207", pn);
 	dissipates("leader", pl);
 	dissipates("follower", pf);
 	dissipates("slax", ps);
+	dissipates("slax_20261207", pn);
 	relaxes("leader", pl);
 	relaxes("slax", ps);
+	relaxes("slax_20261207", pn);
 	printf(failures ? "%d FAILED\n" : "all passed\n", failures);
 	return failures ? 1 : 0;
 }

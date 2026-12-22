@@ -1,30 +1,31 @@
 #!/bin/bash
-# The launcher's gripper support (workspace/wam with GRIPPER=robotiq) without
-# robots, a controller or Docker: the real script, its real settings file with
-# a few lines appended, real tmux panes, the real launch file and node, and
-# the simulated gripper of robotiq_sim.py.
+# The launcher (workspace/wam) without robots or a controller:
 #
-# The launcher normally runs on the robot computer and reaches the programs
-# with `docker exec` into the workspace's container. Here everything is in one
-# place, so stand-ins on the PATH take the place of what is missing:
-#   docker  `docker exec [-it] NAME command` runs the command here; the
-#           container always counts as running
-#   ip, sudo  the CAN interfaces look up and configured
-#   tmux    the real one; where it is older than 3.1 (Ubuntu 20.04's), the
-#           launcher's pane sizes "-l 25%" are passed on as "-p 25"
-# and two idle processes carry the arm programs' names, to see that the
-# gripper commands leave them alone and that `wam stop` still ends everything.
+#     test/launcher_check.sh            after ./install.sh; about two minutes
 #
-# Needs: the workspace at /home/user/wam_ros/wam_ws (the path the launcher has
-# for it inside the container), built with robotiq_teleop; tmux; the joy
-# package. test/robotiq_docker.sh sets that up and runs this.
-#
-# What it goes through: the refusal of HAND_CONTROLLER=yes with
-# GRIPPER=robotiq and of an unknown GRIPPER; GRIPPER=no (no gripper pane);
-# the gripper pane with `wam teleop`; wam status; wam gripper status;
-# wam gripper restart as the gripper's first activation, with the node well,
-# with the serial device gone, with the node hung and with its launch file
-# ended; wam stop.
+# It runs in a container of its own that has no network, so also no CAN interface,
+# on a copy of the workspace: nothing in it can reach an arm or change a file here.
+# Inside, the real launcher starts real tmux panes and the real gripper node against a
+# simulated gripper (robotiq_sim.py). Stand-ins on the PATH take the place of docker
+# (runs the command in place), ip and sudo (the CAN interfaces look up), and two idle
+# processes carry the arm programs' names, to see that the gripper commands leave them
+# alone and that `wam stop` ends everything.
+
+if [ "${1:-}" != --inside ]; then
+	package=$(cd "$(dirname "$0")/.." && pwd)
+	ws=$package/workspace
+	# (ROS_HOSTNAME: without a network the container's own name does not resolve)
+	exec docker run --rm --network none --init -e ROS_HOSTNAME=localhost \
+		-v "$ws":/src/workspace:ro -v "$package":/src/package:ro \
+		-v "$ws/opt/leader":/opt/barrett-canopen:ro -v "$ws/opt/follower":/opt/barrett:ro \
+		wam-teleop:noetic bash -c '
+			mkdir -p /home/user/wam_ros/wam_ws/src/wam_teleop && cd /src/workspace
+			cp -a wam wam_settings.sh commands config tools /home/user/wam_ros/
+			cp -a wam_ws/devel /home/user/wam_ros/wam_ws/
+			tar -C /src/package --exclude=./workspace --exclude=./.git -c . | tar -C /home/user/wam_ros/wam_ws/src/wam_teleop -x
+			exec bash /home/user/wam_ros/wam_ws/src/wam_teleop/test/launcher_check.sh --inside'
+fi
+[ -z "$(ls -d /sys/class/net/can* 2>/dev/null)" ] || { echo "There is a CAN interface here: not running."; exit 1; }
 
 IN=/home/user/wam_ros
 BIN=$IN/wam_ws/devel/lib/wam_teleop
@@ -105,19 +106,18 @@ EOF
 chmod +x "$work/bin"/*
 export PATH=$work/bin:$PATH
 
+cp "$IN/wam_settings.sh" "$work/"
 settings() {  # settings HAND_CONTROLLER GRIPPER: the repository's file, then this test's lines
-	cp "$package/workspace/wam_settings.sh" "$IN/wam_settings.sh"
+	cp "$work/wam_settings.sh" "$IN/wam_settings.sh"
 	cat >> "$IN/wam_settings.sh" <<EOF
 
-# test/robotiq_wam_check.sh
+# test/launcher_check.sh
 HAND_CONTROLLER=$1
 GRIPPER=$2
 GRIPPER_PORT=$PORT
 RECORD=no
 EOF
 }
-cp "$package/workspace/wam" "$IN/wam"
-chmod +x "$IN/wam"
 wam() { "$IN/wam" "$@" </dev/null 2>&1; }
 panes() { tmux list-panes -s -t wam -F '#{@name}' 2>/dev/null | sort | tr '\n' ' '; }
 pane_text() { cat "$IN"/pane_logs/*_gripper.log 2>/dev/null; }

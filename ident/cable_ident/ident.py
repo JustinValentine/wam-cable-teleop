@@ -1,107 +1,110 @@
-"""One convex program for the whole model:
+"""The fit: one convex program for the whole model.
 
-    minimise   sum_j w_j ||G_j theta - y_j||^2 / N
-             + sum_i lam_i ( -log det J_i + tr(J0_i^-1 J_i) )      prior (optional)
-             + s sum (w_k - w_k+1)^2                                smoothness of the
-                                                                    element forces
-    s.t.       J_i(delta_i) >= eps I    pseudo-inertia of links 1-4 (physical consistency)
-               element forces, viscous coefficients, rotor inertias >= 0  (passive friction)
+    minimise   ||G theta - y||^2 / N
+             + sum_i lam_i ( -log det J_i + tr(J0_i^-1 J_i) )      links 1-3 stay near the CAD model
+             + s sum_k (w_k - w_k+1)^2                             neighbouring slip forces are alike
+    s.t.       J_i >= eps I                                        links 1-4 are physically possible
+               slip forces, viscous friction, rotor inertias >= 0  the friction only takes energy out
 
-theta = [beta_rb = K delta, friction..., rotors, offsets]: the rigid-body base
-parameters are the 22 regrouped combinations (regressor_W.h) of the 40
-standard ones delta. J_i is the 4x4 pseudo-inertia (Wensing, Kim & Slotine,
-RA-L 2017); the log-det term is the Bregman divergence to a prior (Lee,
-Wensing & Park, T-RO 2020). A Jenkins element with a fixed slip displacement
-is linear in its slip force, so the presliding hysteresis joins the convex
-program (Prandtl-Ishlinskii / Maxwell-slip with fixed thresholds)."""
+theta = [K delta, friction, rotors, offsets, tilt]: the 22 rigid-body parameters the arm's torque depends on are
+combinations K of the links' 40 standard ones delta. J_i is link i's 4x4 pseudo-inertia. See ../METHOD.md."""
 import os
+from collections import namedtuple
 
 import cvxpy as cp
 import numpy as np
 
+from . import slow
+from .features import LABELS, columns
+
 HERE = os.path.dirname(os.path.abspath(__file__))
-K_RB = np.load(os.path.join(HERE, 'K_rb.npy'))   # (22, 40): Feas-Ident-WAM4's sympybotics model
+K_RB = np.load(os.path.join(HERE, 'K_rb.npy'))   # (22, 40)
 DELTA_CAD = np.load(os.path.join(HERE, 'delta_cad_wam7_links1to4.npy'))  # WAM7 CAD, links 1-4
 N_RB = 22
+PRIOR = (1e-3, 1e-3, 1e-3, 0.0)  # lam_i. Link 4 carries the wrist, which the CAD model does not know
+SMOOTH = 1e-2                    # s
+EPS = 1e-5
+
+# Equations about one joint (axis 'j1' .. 'j4') or one motor ('m2', 'm3') from one Segment, compressed: R is
+# triangular and ||G theta - y|| = ||R [theta, -1]|| for every theta. n: samples; name: the recording.
+Block = namedtuple('Block', 'name slow axis n R')
+
+
+def blocks(seg):
+    """The equations a Segment gives.
+    Fast excitation: all four joints. Slow sweep of one joint: that joint only, since a joint that is held still
+    carries a friction load that nothing in the recording explains. Slow sweep of one motor: the torque of that
+    motor, freed of its own constant and slope along the sweep, so that it says how much friction the motor has
+    and nothing about gravity."""
+    G, y = columns(seg)
+    if seg.axis is None or seg.axis[0] == 'j':
+        for j in range(4) if seg.axis is None else [int(seg.axis[1]) - 1]:
+            yield block(seg, 'j%d' % (j + 1), G[:, j], y[:, j])
+        return
+    centre, u, _ = slow.AXES[seg.axis]
+    A = np.column_stack([np.einsum('njp,j->np', G, u), y @ u])
+    travel = ((seg.q - centre) @ u / (u @ u))[seg.crop]
+    free = np.linalg.qr(np.column_stack([np.ones(len(travel)), travel]))[0]
+    A -= free @ (free.T @ A)
+    yield block(seg, seg.axis, A[:, :-1], A[:, -1])
+
+
+def block(seg, axis, G, y):
+    return Block(seg.name, seg.axis is not None, axis, len(y), np.linalg.qr(np.column_stack([G, y]), mode='r'))
+
+
+def rms(some, theta):
+    """What theta leaves unexplained over some Blocks, N m rms."""
+    return np.sqrt(sum(np.sum((b.R @ np.append(theta, -1.0)) ** 2) for b in some) / sum(b.n for b in some))
+
+
+def rms_apart(some, theta, other):
+    """How far the torques of two models are apart over some Blocks, N m rms."""
+    return np.sqrt(sum(np.sum((b.R[:, :-1] @ (theta - other)) ** 2) for b in some) / sum(b.n for b in some))
 
 
 def pseudo_inertia(d):
-    """d = [Lxx, Lxy, Lxz, Lyy, Lyz, Lzz, lx, ly, lz, m] (L about the link
-    frame origin, l = m c). numpy or cvxpy."""
+    """Of one link, d = [Lxx, Lxy, Lxz, Lyy, Lyz, Lzz, lx, ly, lz, m] (L about the link frame's origin, l = m c).
+    numpy or cvxpy."""
     Lxx, Lxy, Lxz, Lyy, Lyz, Lzz, lx, ly, lz, m = [d[i] for i in range(10)]
     h = 0.5 * (Lxx + Lyy + Lzz)
     rows = [[h - Lxx, -Lxy, -Lxz, lx], [-Lxy, h - Lyy, -Lyz, ly], [-Lxz, -Lyz, h - Lzz, lz], [lx, ly, lz, m]]
-    if isinstance(d, np.ndarray):
-        return np.array(rows, dtype=float)
-    return cp.bmat(rows)
+    return np.array(rows, dtype=float) if isinstance(d, np.ndarray) else cp.bmat(rows)
 
 
-def nonneg(label):
-    return label.startswith(('ms_', 'fc_', 'fv_', 'Ia_'))
+def identify(some):
+    """Fits the model to Blocks. Returns (theta, the four links' masses, the solver's status)."""
+    R = np.linalg.qr(np.vstack([b.R for b in some]), mode='r')
+    # a sample counts as four equations, one per joint, also where only one of them is used
+    N = sum(b.n if not b.slow else 4 * b.n for b in some)
+    names = LABELS[N_RB:]
+    positive = np.array([l.startswith(('ms_', 'fv_', 'Ia_')) for l in names])
+    # motor 1's rotor cannot be told from link 1's inertia: 0
+    used = np.diag([0.0 if l == 'Ia_m1' else 1.0 for l in names])
 
-
-def compress(blocks, joint_weights=None):
-    """Stack (G, y) blocks and QR-compress: ||G th - y||^2 = ||R th - c||^2 + sse0."""
-    w = np.ones(4) if joint_weights is None else np.asarray(joint_weights, dtype=float)
-    Gs = [(G * np.sqrt(w)[None, :, None]).reshape(-1, G.shape[2]) for G, _ in blocks]
-    ys = [(y * np.sqrt(w)[None, :]).reshape(-1) for _, y in blocks]
-    G, y = np.concatenate(Gs), np.concatenate(ys)
-    Q, R = np.linalg.qr(G)
-    c = Q.T @ y
-    return R, c, float(y @ y - c @ c), G.shape[0]
-
-
-def identify(blocks, labels, joint_weights=None, prior=DELTA_CAD, prior_lam=(1e-3, 1e-3, 1e-3, 0.0),
-             smooth=1e-2, eps=1e-5, drop=('Ia_m1',), constrained=True, solver='CLARABEL'):
-    """blocks: [(G, y)] from features.columns; labels: features.labels(spec).
-    drop: columns pinned to 0 (motor 1's rotor is J1's link inertia in the
-    base parameters). constrained=False: ordinary least squares (ablation)."""
-    R, c, sse0, nrows = compress(blocks, joint_weights)
-    p = len(labels)
-    if not constrained:
-        keep = [i for i, l in enumerate(labels) if l not in drop]
-        th = np.zeros(p)
-        th[keep] = np.linalg.lstsq(R[:, keep], c, rcond=None)[0]
-        return dict(theta=th, delta=None, status='ols', labels=list(labels))
-    delta = cp.Variable(40)
-    rest = cp.Variable(p - N_RB)
-    pin = np.diag([0.0 if labels[N_RB + k] in drop else 1.0 for k in range(p - N_RB)])
-    theta = cp.hstack([K_RB @ delta, pin @ rest])
-    obj = cp.sum_squares(R @ theta - c) / nrows
-    cons, Js = [], []
-    for i in range(4):
+    delta, rest = cp.Variable(40), cp.Variable(len(names))
+    theta = cp.hstack([K_RB @ delta, used @ rest])
+    cost = cp.sum_squares(R[:-1, :-1] @ theta - R[:-1, -1]) / N
+    limits = [rest[k] >= 0 for k in np.flatnonzero(positive)]
+    for i, lam in enumerate(PRIOR):
         J = pseudo_inertia(delta[10 * i:10 * i + 10])
-        Js.append(J)
-        cons.append(J >> eps * np.eye(4))
-    cons += [rest[k] >= 0 for k, l in enumerate(labels[N_RB:]) if nonneg(l)]
-    if prior is not None:
-        for i, lam in enumerate(prior_lam):
-            if lam > 0:
-                J0 = pseudo_inertia(prior[10 * i:10 * i + 10])
-                e, V = np.linalg.eigh(J0)
-                J0 = V @ np.diag(np.maximum(e, 1e-4)) @ V.T
-                obj = obj + lam * (-cp.log_det(Js[i]) + cp.trace(np.linalg.inv(J0) @ Js[i]))
-    if smooth:
-        groups = {}
-        for k, l in enumerate(labels[N_RB:]):
-            if l.startswith('ms_'):
-                groups.setdefault(l.rsplit('_', 1)[0], []).append(k)
-        for ks in groups.values():
-            for a, b in zip(ks[:-1], ks[1:]):
-                obj = obj + smooth * cp.square(rest[a] - rest[b])
-    prob = cp.Problem(cp.Minimize(obj), cons)
-    for s in (solver, 'SCS'):
-        try:
-            prob.solve(solver=s, **({'max_iters': 200000, 'eps': 1e-9} if s == 'SCS' else {}))
-        except cp.error.SolverError:
-            continue
-        if prob.status in ('optimal', 'optimal_inaccurate'):
-            break
-    if prob.status not in ('optimal', 'optimal_inaccurate'):
-        raise RuntimeError('identification: ' + str(prob.status))
-    th = np.concatenate([K_RB @ delta.value, pin @ rest.value])
-    th[N_RB:][[nonneg(l) for l in labels[N_RB:]]] = np.maximum(th[N_RB:][[nonneg(l) for l in labels[N_RB:]]], 0.0)
-    d = delta.value
-    return dict(theta=th, delta=d, status=prob.status, labels=list(labels),
-                min_eig=[float(np.linalg.eigvalsh(pseudo_inertia(d[10 * i:10 * i + 10])).min()) for i in range(4)],
-                masses=[float(d[10 * i + 9]) for i in range(4)])
+        limits.append(J >> EPS * np.eye(4))
+        if lam > 0:
+            e, V = np.linalg.eigh(pseudo_inertia(DELTA_CAD[10 * i:10 * i + 10]))
+            J0 = V @ np.diag(np.maximum(e, 1e-4)) @ V.T
+            cost = cost + lam * (-cp.log_det(J) + cp.trace(np.linalg.inv(J0) @ J))
+    for k in range(len(names) - 1):
+        a, b = names[k], names[k + 1]
+        if a.startswith('ms_') and a.rsplit('_', 1)[0] == b.rsplit('_', 1)[0]:
+            cost = cost + SMOOTH * cp.square(rest[k] - rest[k + 1])
+
+    problem = cp.Problem(cp.Minimize(cost), limits)
+    try:
+        problem.solve(solver='CLARABEL')
+    except cp.error.SolverError:
+        pass
+    if problem.status not in ('optimal', 'optimal_inaccurate'):
+        raise SystemExit('The fit found no solution (%s). Check the recordings with `runs`.' % problem.status)
+    tail = used @ rest.value
+    tail[positive] = np.maximum(tail[positive], 0.0)
+    return np.concatenate([K_RB @ delta.value, tail]), delta.value[9::10], problem.status

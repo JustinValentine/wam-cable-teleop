@@ -148,7 +148,7 @@ void testExpectedAgainstSimulation() {
 	      "bestPhase(): one period, 0.625 ms from either edge");
 }
 
-/* The ten recorded runs: the medians of rx_age (ms) at
+/* The ten sessions, by their recordings' names: the medians of rx_age (ms) at
  * the follower and at the leader, before the follower's link and after
  * (scripts/teleop_log.py prints them). */
 void testRecordedSessions() {
@@ -157,11 +157,11 @@ void testRecordedSessions() {
 		double followerBefore, leaderBefore, followerLinked, leaderLinked;
 	};
 	const Session sessions[] = {
-		{"run 1", 1.317, 0.683, 0.679, 1.321}, {"run 2", 1.007, 0.993, 0.369, 1.631},
-		{"run 3", 1.095, 0.904, 0.452, 1.548}, {"run 4", 0.062, 1.960, 1.386, 2.614},
-		{"run 5", 0.273, 1.727, 1.635, 2.365}, {"run 6", 1.284, 0.715, 0.663, 1.337},
-		{"run 7", 0.772, 1.227, 0.128, 1.872}, {"run 8", 1.182, 0.817, 0.534, 1.466},
-		{"run 9", 1.025, 0.975, 0.382, 1.618}, {"run 10", 1.375, 0.626, 0.714, 1.286},
+		{"teleop_20261111_143556", 1.317, 0.683, 0.679, 1.321}, {"teleop_20261111_144218", 1.007, 0.993, 0.369, 1.631},
+		{"teleop_20261111_145511", 1.095, 0.904, 0.452, 1.548}, {"teleop_20261111_150724", 0.062, 1.960, 1.386, 2.614},
+		{"teleop_20261111_151553", 0.273, 1.727, 1.635, 2.365}, {"teleop_20261111_160807", 1.284, 0.715, 0.663, 1.337},
+		{"teleop_20261111_163659", 0.772, 1.227, 0.128, 1.872}, {"teleop_20261119_130740", 1.182, 0.817, 0.534, 1.466},
+		{"teleop_20261119_184855", 1.025, 0.975, 0.382, 1.618}, {"teleop_20261119_190502", 1.375, 0.626, 0.714, 1.286},
 	};
 	for (size_t i = 0; i < sizeof(sessions) / sizeof(sessions[0]); ++i) {
 		const Session& s = sessions[i];

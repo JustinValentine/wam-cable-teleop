@@ -100,7 +100,7 @@ def read(path):
 class Gravity:
     """libbarrett's calibrated gravity model of one arm (kinematics.moving and
     gravity_compensation.mus of its configuration group)."""
-    G_WORLD = np.array([0.0, 0.0, -9.805])
+    G = 9.805
 
     def __init__(self, arm_group):
         moving = arm_group['kinematics']['moving']
@@ -119,8 +119,9 @@ class Gravity:
         R[..., 0, 2] = st * sa; R[..., 1, 2] = -ct * sa; R[..., 2, 2] = ca
         return R
 
-    def torque(self, q):
+    def torque(self, q, g_world=(0.0, 0.0, -G)):
         q = np.atleast_2d(q)
+        g_world = np.array(g_world)
         n = q.shape[0]
         Rp = [self._rot(q[:, j] + self.theta[j], np.full(n, self.alpha[j])) for j in range(self.dof)]
         Rw, R = [], np.broadcast_to(np.eye(3), (n, 3, 3))
@@ -130,7 +131,7 @@ class Gravity:
         tau = np.zeros((n, self.dof))
         t_next = None
         for j in range(self.dof - 1, -1, -1):
-            g = np.einsum('nij,i->nj', Rw[j], self.G_WORLD)
+            g = np.einsum('nij,i->nj', Rw[j], g_world)
             t = np.cross(g, self.mu[j][None, :])
             if t_next is not None:
                 t = t + np.einsum('nij,nj->ni', Rp[j + 1], t_next)
@@ -144,3 +145,11 @@ class Gravity:
         q0 = q.copy()
         q0[:, first:] = 0.0
         return (self.torque(q) - self.torque(q0))[:, :4]
+
+    def tilt(self, q):
+        """What a base that is not level adds on J1-J4, per rad of tilt about x and about y: (n, 4, 2)."""
+        return np.stack([self.torque(q, (0.0, self.G, 0.0))[:, :4], self.torque(q, (-self.G, 0.0, 0.0))[:, :4]], axis=2)
+
+
+def gravity_of(arm):
+    return Gravity(read(arm.config)[arm.group])

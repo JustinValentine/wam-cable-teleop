@@ -1,0 +1,5 @@
+# The Sony navigation controller: /dev/nav_controller, readable by everyone, by USB or Bluetooth.
+SUBSYSTEM=="hidraw", KERNELS=="*054C:042F*", MODE="0666"
+KERNEL=="js[0-9]*", SUBSYSTEM=="input", ATTRS{name}=="*Navigation Controller*", SYMLINK+="nav_controller", MODE="0666"
+# BlueZ pairs it over USB only under this exact name; the kernel calls it "Sony Navigation Controller".
+SUBSYSTEM=="hid", ENV{HID_ID}=="0003:0000054C:0000042F", ENV{HID_NAME}="Navigation Controller"

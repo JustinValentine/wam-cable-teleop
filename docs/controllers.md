@@ -50,8 +50,8 @@ and `ki = 0` in the follower's configuration.
 
 | Follower | J1 | J2 | J3 | J4 | J5 | J6 | J7 |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| kp | 750 | 1000 | 400 | 200 | 20 | 10 | 8 |
-| kd | 10 | 8 | 3.3 | 0.8 | 0.5 | 0.5 | 0.05 |
+| kp | 750 | 1000 | 400 | 200 | 30 | 25 | 8 |
+| kd | 10 | 8 | 3.3 | 2.0 | 0.5 | 0.5 | 0.05 |
 | limit (N m) | 50 | 80 | 50 | 30 | 5 | 5 | 5 |
 
 The leader's J1-J4 gains are compiled in (`lib/wam8g_teleop.h`). Its wrist
@@ -101,9 +101,9 @@ inertial torque is limited to a few hertz.
   (`lib/cable_drive_model.h`): a rigid body with 22 base parameters, rotor
   inertia, viscous friction at the motors, and cable friction as
   spring-and-slider (Jenkins) elements driven by motor position, six per motor
-  and six each on J2 and J3. Parameters: `lib/cable_params_wam8g.h` for the
-  leader, `lib/cable_params_slax_20261112.h` or `lib/cable_params_zeus_hand.h`
-  for the follower. See `ident/README.md`.
+  and six each on J2 and J3. Parameters: `lib/cable_params_leader.h` and
+  `lib/cable_params_follower.h`, written by `wam cal model`. See
+  `ident/README.md`.
 * `--model legacy` (default): `tau_model = W(q, dq, s ddq) beta`
   (`lib/estimator_systems.h`, regressor in `lib/regressor_W.h`) with 30
   parameters: gravity, Coriolis, viscous friction and a share `s` of the
@@ -120,7 +120,7 @@ The leader sends its `ext` for J1-J4 to the follower.
     W      = sign * rot * (reading - reading_at_zero) - (weight_now - weight_at_zero)
     tau_ft = J_tool(q)^T W
 
-* `weight` is the gripper's, from `ft_tool.conf` (written by `wam ft-cal`).
+* `weight` is the gripper's, from `ft_tool.conf` (written by `wam cal gripper`).
   The zero is taken at the link pose and again by `wam ft-zero`.
 * `W` is limited to 60 N and 6 N m, to 2000 N/s and 200 N m/s, and low-passed
   at 40 Hz.
@@ -189,6 +189,9 @@ direction of motion:
    faster than 0.3 Hz is held back on that joint for a while and then comes
    back. A steady push or a carried load is never held back.
 
+Both are on without a line in `wam_settings.sh`. `--feed-damping 0,0` and
+`--feed-guard 0,0` turn them off.
+
 `--feed-damping-floor` (key `D`) damps J7 from the first touch while in
 contact, before any swing shows; `--feed-damping-most` bounds each wrist
 joint's damping below where its own loop would ring.
@@ -218,79 +221,27 @@ fine turn.
 ### Wrist load scaling
 
 The wrists are coupled joint to joint, so a load on the gripper reaches the
-leader as a wrist torque. Two things make that torque wrong for the hand:
+leader as a wrist torque. The follower's grasp point is about three times
+further from its wrist than the handle is from the leader's, so a carried
+weight feels too heavy.
 
-* The grasp point is 0.21 m out from the follower's wrist centre along its
-  tool axis (the axis of J7), and the handle 0.07 m out from the leader's. A
-  force at the grasp point loads the follower's J6 over the whole lever, J5
-  over the lever times the sine of J6, and J7 not at all. The handle sits the
-  same way on the leader's J7 and J6, so the same force should turn each of
-  them with a third of the torque it puts on its partner.
-* The coupling does not copy the load anyway. It copies what the follower's
-  position controller pushes with: here about 0.65 of the sensor's torque on
-  J6, more or less a friction band of about 0.3 N m depending on the direction
-  the load was last moved in. The 0.65 is not friction; it looks like a
-  difference between the arm's torque unit and the sensor's, and should be
-  measured with a known weight on any other pair of arms.
-
-With `leader_wam8g --hand-reflect a` (key `h`, 0 to 1) the leader's J6 and J7
-get
+With `leader_wam8g --hand-reflect a` (key `h`, 0 to 1; off unless set) the
+leader's J6 and J7 get, below 1 Hz,
 
     c = a * lowpass_1Hz( k * dz(tau_sensed) - tau_delivered )
 
-held within 0.5 N m + |tau_sensed|, and 3 N m. `dz` is a 0.15 N m deadzone.
+`tau_sensed` is the follower's measured wrist torque, `k` is handle lever /
+grasp lever (`--hand-lever`, `--grasp-lever`), `tau_delivered` is what the
+position coupling and the force channel already apply, and `dz` is a 0.15 N m
+deadzone. The result is held within 0.5 N m + |tau_sensed| and 3 N m. At
+`a = 1` a carried weight is felt as its own force at the handle. Above 1 Hz
+nothing changes, so a contact starts as stiff as before.
 
-`tau_sensed` is the follower's measured wrist torque mapped to the joint,
-`k` is handle lever / grasp lever (`--hand-lever`, `--grasp-lever`), and
-`tau_delivered` is what this joint's position controller and wrist force
-channel apply. At `a = 1` the wrist settles on `k * tau_sensed`: a carried
-weight is felt as its force at the handle, whatever the follower's friction
-does. Above 1 Hz the coupling acts as before, so a contact starts as stiff as
-it did and then settles to the scaled force (`lib/hand_reflect.h`).
-
-Below 1 Hz the leader's wrist no longer feels the position error, so it is
-a force source there. The deadzone keeps a small offset of the sensor from
-pushing a wrist that nobody holds, against which only the leader's own wrist
-friction would act. The bound keeps the position error felt when the
-follower's wrist is stopped by something the sensor does not see (a joint
-stop, the wrist housing): all but 0.5 N m of the coupling's pull remains.
-Both come from a closed-loop simulation of the wrist pair, which also found
-no hunting against the follower's stiction with the wrist force gain at 0.2
-or below. Keep a hand on the handle while the scaling is on.
-
-It needs the follower's `--ft wrist` or `all` and fades out with the sensor.
-J8 is not changed: its partner is the follower's J7, which turns about the
-tool axis, where the grasp point's force has no lever. With nothing measured,
-the follower's wrist drag is also taken out of the leader's wrist below 1 Hz.
-Off by default.
-
-`--grasp-lever` is the lever as the sensor sees it, which need not be a
-ruler's: how far the sensor's measuring origin lies beyond the tool plate is
-not calibrated (`ft_tool_cal.py --origin-z`). `scripts/grasp_lever.py` reads
-it from a follower recording in which the load is held level and still for a
-few seconds. In recordings here, loads of 8 N and more acted 0.16 to 0.17 m
-from the wrist centre where a ruler gives 0.21 m.
-
-Replayed on those recordings with the follower's J6 loaded by more than
-1 N m, leader J7's torque in the load's direction (median, N m) against the
-measured force acting at the handle:
-
-| | plain coupling | force at the handle | scaled, lever 0.165 | scaled, lever 0.21 |
-| --- | --- | --- | --- | --- |
-| raising the load | 1.61 | 0.86 | 0.94 | 0.76 |
-| lowering it | 0.91 | 0.84 | 0.76 | 0.61 |
-| holding it still | 0.94 | 0.71 | 0.68 | 0.54 |
-
-Raising a load, the follower's wrist friction adds to it and the coupling
-copies the sum, about twice the torque the hand should feel.
-
-A moment about the grasp point (a twist with no force) is scaled like the
-rest. Scaling only the force's share and passing the moment in full was tried
-on recordings and not kept. It depends on the lever being exact: with the
-grasp lever set longer than the sensor's, part of a carried weight counts as
-an opposing moment and the hand is left with too little, and a contact nearer
-the wrist than grasp lever minus handle lever arrives reversed. It needs the
-sensor's origin calibrated first.
+It needs the follower's `--ft wrist` or `all`, and fades out with the sensor.
+Keep a hand on the handle while it is on: below 1 Hz the leader's wrist no
+longer holds its position. `scripts/grasp_lever.py` finds the grasp lever
+from a recording in which a load is held level and still
+([force-torque-sensor.md](force-torque-sensor.md)).
 
 ## 6. Dynamics compensation (`dyn - grav`)
 
@@ -299,28 +250,13 @@ sensor's origin calibrated first.
   (`--ff-inertia`). The key `m` changes both shares live
   (`lib/cable_drive_dynamics.h`). The estimate of section 4 always uses the
   whole model. Only these shares are fed forward, because feeding all of the
-  friction or a filtered inertia forward feeds the arm's own motion back. Keep
-  the friction share at 0.5 or below.
+  friction or a filtered inertia forward feeds the arm's own motion back. Too
+  much of the friction share at rest makes an arm drift when it is let go.
 * Legacy model: the model's torque as in section 4.
 * Leader J6: a friction feedforward `nm * tanh(dq / 0.05 rad/s)` for its
   bearing drag (`--j6-friction nm`).
 
-## 7. Typical options
-
-A plain start, without the contact options:
-
-    leader_wam8g --law u4 --force-gain 0.4 --force-notch 35 --wrist --j6-friction 0.20 \
-                 --model cable --ff-friction 0.2 --ki-scale 0 --reference age
-    follower     --sync wam8g --law u4 --force-gain 0.4 --force-notch 35 \
-                 --ft all --ft-tool config/follower-slax-skid-ft/ft_tool.conf \
-                 --ki-scale 0 --reference age --model cable --ff-friction 0.4 --ff-inertia 0.25
-
-`workspace/wam_settings.sh` holds the full set in use (force gains 0.8 and
-0.7 with `--estimator matched` and the options of section 5) and
-`workspace/wam` starts both programs. `leader_wam8g --help` and
-`follower --help` list every option.
-
-## 8. What comes from libbarrett
+## 7. What comes from libbarrett
 
 The 500 Hz loop, CAN communication, the joint PID of section 2, gravity
 compensation, kinematics and the safety system. The follower uses the standard
@@ -337,7 +273,7 @@ The PID step, from the library's `systems/detail/pid_controller-inl.h`:
 The programs set its reference with `wam.trackReferenceSignal(...)` and add
 `u` with `connect(wamJPOutput, wam.input)`.
 
-## 9. Limits of joint-to-joint reflection
+## 8. Limits of joint-to-joint reflection
 
 Joint torques are copied joint for joint between two arms that differ beyond
 the elbow. A force on the gripper therefore does not reach the operator as one

@@ -1,81 +1,34 @@
 #!/usr/bin/env bash
-# wam: start and stop the WAM teleop (and the haptic saber demo) in one tmux
-# session ("wam") that works at the screen or over SSH. Settings:
-# wam_settings.sh, next to this script.
+# wam: runs the teleop. `wam` alone lists the commands; docs/running.md explains
+# them. Settings: wam_settings.sh. The calibrations, the build and the checks are
+# in commands/.
 #
-#   wam teleop   wam8g leader + P2 follower (+ hand controller or gripper, + a recording)
-#   wam saber    the haptic saber on the wam8g
-#   wam stop     ends whichever runs; Shift-Idle the arms when it asks
-#                (Ctrl-C while it waits, or wam stop --force: kill what is left)
-#   wam status   what is running
-#   wam attach   back into the session (Ctrl-b d leaves it running)
-#   wam joytest  shows the navigation controller's buttons as you press them
-#   wam settings [leader|follower]  what the arm programs printed about their
-#                settings at the latest start (both unless one is named); the
-#                panes show only where that is and any warning in it
-#   wam 4c on|off  4C on both arms mid-teleop ('c' in either arm's pane too)
-#   wam pp on|off  plain P-P on both arms mid-teleop ('p' in either pane too)
-#   wam log [file ...]  timing and link summary of the latest (or the given)
-#                recordings the arm programs wrote themselves (RECORD=native)
-#   wam ft-cal   calibrate the gripper beyond the follower's force/torque
-#                sensor: the follower alone goes to the sync pose and turns
-#                its wrist through a set of poses BY ITSELF (about a minute),
-#                then the gripper's mass and centre of mass are fitted from
-#                that recording. wam ft-cal FILE fits a given recording
-#                instead (one made with --ft log, nothing touching the gripper)
-#   wam ft-zero  take the force/torque sensor's zero again mid-teleop, against
-#                its drift ('z' in the follower's pane too): nothing may touch
-#                the gripper for the second it takes
-#   wam gripper restart  restart the Robotiq gripper mid-teleop, from any
-#                terminal (GRIPPER=robotiq; L2 + circle held 1 s does the
-#                same): its serial port is closed and opened, the gripper reset
-#                and activated. Its fingers run through their travel, so
-#                whatever they hold falls. The arms' programs are not touched.
-#   wam gripper status   the gripper's state in one line
-#   wam cal zero     the follower's zero calibration (Barrett's bt-wam-zerocal)
-#   wam cal gravity  the follower's gravity calibration (bt-wam-gravitycal)
-#   wam cal excite NAME  one excitation run of the follower for the dynamics
-#                identification, written to excitation/slax_<date>_NAME.dat
-#   wam cal check    where the two calibrations read and write, nothing started
-#                In all three the follower MOVES BY ITSELF through large poses;
-#                they use the follower's configuration folder (FOLLOWER_CONF),
-#                not the leader's, which Barrett's utilities would pick here.
-#
-# Each pane's output is saved in pane_logs/<start time>_<pane>.log.
-# Starting one demo while the other runs offers to stop it first. The arms
-# are never activated or linked by this script: their programs still ask for
-# Shift-Activate, 'l' and Enter as before.
+# The same script runs on the host and inside the Docker container: on the host it
+# opens a tmux session with one pane per program, and each pane runs
+# `docker exec ... wam _run <program>`. Nothing here activates or links an arm.
 
 set -uo pipefail
 
 REPO=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)
-CONTAINER=wam_ros
-IN=/home/user/wam_ros            # the repository inside the container
+IN=/home/user/wam_ros                 # this folder inside the container
+PKG=$REPO/wam_ws/src/wam_teleop       # the code; in a clone, the folder above this one
+[ -f "$PKG/package.xml" ] || PKG=$(dirname "$REPO")
 SESSION=wam
 LEADER_CONF=$IN/config/wam8g/default.conf
-FOLLOWER_CONF=$IN/wam_ws/src/wam_teleop/config/follower-zeus-hand/follower.conf
 BIN=$IN/wam_ws/devel/lib/wam_teleop
-TOPICS="/leader/joint_states /follower/joint_states /leader/gravity /follower/gravity /follower/hand/velocity_setpoint
-	/nav_controller_teleop/joy /follower/hand/next_pose"
-PANE_LOGS=$REPO/pane_logs        # each pane's output (on the host, not in the container)
+PANE_LOGS=$REPO/pane_logs
 LOG_STAMP=$(date +%Y%m%d_%H%M%S)
 # shellcheck source=wam_settings.sh
 source "$REPO/wam_settings.sh"
-# Defaults for settings an older wam_settings.sh may not have.
-RECORD=${RECORD:-$([ "${RECORD_BAG:-yes}" = yes ] && echo bag || echo no)}   # native | bag | both | no
-LEADER_CAN=${LEADER_CAN:-can1}
-FOLLOWER_CAN=${FOLLOWER_CAN:-can0}
-LEADER_CPU=${LEADER_CPU:-}
-FOLLOWER_CPU=${FOLLOWER_CPU:-}
-LEADER_EXTRA=${LEADER_EXTRA:-}
-FOLLOWER_EXTRA=${FOLLOWER_EXTRA:-}
-FT_TOOL=${FT_TOOL:-wam_ws/src/wam_teleop/config/follower-zeus-hand/ft_tool.conf}   # in the repository
-FT_ORIGIN_Z=${FT_ORIGIN_Z:-}
-CAN_TXQUEUELEN=${CAN_TXQUEUELEN:-100}   # frames; see check_can
-# The Robotiq 2F gripper: off unless wam_settings.sh says GRIPPER=robotiq.
-GRIPPER=${GRIPPER:-no}                        # no | robotiq
-GRIPPER_PORT=${GRIPPER_PORT:-/dev/ttyUSB0}    # its serial device, as the container sees it
-GRIPPER_ARGS=${GRIPPER_ARGS:-}                # more arguments for launch/robotiq_nav_controller.launch
+# shellcheck source=commands/cal.sh
+source "$REPO/commands/cal.sh"
+# shellcheck source=commands/build.sh
+source "$REPO/commands/build.sh"
+# shellcheck source=commands/check.sh
+source "$REPO/commands/check.sh"
+FT_ORIGIN_Z=${FT_ORIGIN_Z:-}          # m from the tool plate to the sensor's measuring origin, if known
+TOPICS="/leader/joint_states /follower/joint_states /leader/gravity /follower/gravity /follower/hand/velocity_setpoint
+	/nav_controller_teleop/joy /follower/hand/next_pose"
 [ "$GRIPPER" = robotiq ] && TOPICS="$TOPICS /robotiq_teleop/joint_states"
 
 # Programs, as `pgrep -f` patterns inside the container.
@@ -88,6 +41,7 @@ P_GRIPPER="roslaunch wam_teleop robotiq_nav_controller.launch"
 P_GRIPPER_NODE="^$BIN/robotiq_teleop( |$)"
 P_BAG="/rosbag/record|/rosbag record"
 P_OTHER_ARM="wam8g_j6_friction|dynamics_excitation|bt-wam-"   # anything else on the arms
+P_ANY_ARM="^[^ ]*/(leader_wam8g|follower|wam8g_j6_friction|dynamics_excitation_[a-z]+|bt-wam-[a-z]+)( |$)"
 
 # ---- inside the container: one component per tmux pane ---------------------
 
@@ -111,9 +65,9 @@ arm_options() {
 	case "$RECORD" in
 	native|no) out+=" --no-ros-state" ;;
 	esac
-	# The settings printed at the start go to a file beside the recording (wam settings shows them):
-	# in a half-screen pane they were 70 to 90 wrapped lines before the first prompt.
+	# The settings printed at the start go to a file beside the recording (wam settings shows them).
 	[ "${QUIET_START:-yes}" = yes ] && out+=" --quiet-start"
+	[ -n "${LIVE_VIEW:-}" ] && out+=" --live-view $LIVE_VIEW"
 	[ "$arm" = leader ] && cpu=$LEADER_CPU || cpu=$FOLLOWER_CPU
 	if [ -n "$cpu" ]; then
 		if [ -d "/sys/devices/system/cpu/cpu$cpu" ]; then
@@ -143,7 +97,9 @@ container_run() {
 	# shellcheck disable=SC1091
 	source /opt/ros/noetic/setup.bash
 	# shellcheck disable=SC1091
-	source "$IN/wam_ws/devel/setup.bash"
+	[ -f /opt/gripper_ws/devel/setup.bash ] && source /opt/gripper_ws/devel/setup.bash
+	# shellcheck disable=SC1091
+	[ -f "$IN/wam_ws/devel/setup.bash" ] && source "$IN/wam_ws/devel/setup.bash"
 	case "$1" in
 	roscore) exec roscore ;;
 	hand) wait_master && exec roslaunch wam_teleop hand_nav_controller.launch ;;
@@ -189,13 +145,13 @@ container_run() {
 		wait_master || exit 1
 		export BARRETT_CONFIG_FILE=$LEADER_CONF
 		# shellcheck disable=SC2086
-		exec rosrun wam_teleop leader_wam8g $LEADER_ARGS $LEADER_EXTRA $(arm_options leader "$2") 127.0.0.1 5555 5554 ;;
+		exec rosrun wam_teleop leader_wam8g "${LEADER_OPTIONS[@]}" $(arm_options leader "$2") 127.0.0.1 5555 5554 ;;
 	follower)
 		wait_master || exit 1
 		export BARRETT_CONFIG_FILE=$FOLLOWER_CONF
-		[ "${SPREAD_POSES:-yes}" = yes ] || FOLLOWER_ARGS="$FOLLOWER_ARGS --no-spread-poses"
+		[ "${SPREAD_POSES:-yes}" = yes ] || FOLLOWER_OPTIONS+=(--no-spread-poses)
 		# shellcheck disable=SC2086
-		exec rosrun wam_teleop follower $FOLLOWER_ARGS $FOLLOWER_EXTRA $(arm_options follower "$2") 127.0.0.1 5554 5555 ;;
+		exec rosrun wam_teleop follower "${FOLLOWER_OPTIONS[@]}" $(arm_options follower "$2") 127.0.0.1 5554 5555 ;;
 	ftcal)
 		# The follower alone, no ROS, no leader: follower --ft-cal turns the gripper
 		# through its calibration poses and records the sensor (wam ft-cal).
@@ -204,50 +160,10 @@ container_run() {
 		exec "$BIN/follower" --sync wam8g --ft-cal --no-ros --record "$IN/teleop_logs/ftcal_${2}_follower.tlog" \
 			$([ -n "$FOLLOWER_CPU" ] && [ -d "/sys/devices/system/cpu/cpu$FOLLOWER_CPU" ] && echo "--rt-cpu $FOLLOWER_CPU") \
 			127.0.0.1 5554 5555 ;;
-	calzero|calgravity|calcheck)
-		# Barrett's utilities for the follower's arm. They read calibration.conf and write
-		# calibration_data/<arm>/ under ~/.barrett when that folder exists, /etc/barrett
-		# otherwise (EtcPathRelative in the library's config.h); in this container
-		# ~/.barrett is the leader's folder. So they get a HOME whose .barrett is the
-		# follower's configuration folder: the files follower.conf includes.
-		local dir
-		dir=$(dirname "$FOLLOWER_CONF")
-		mkdir -p /tmp/follower-cal-home && ln -sfn "$dir" /tmp/follower-cal-home/.barrett
-		export HOME=/tmp/follower-cal-home BARRETT_CONFIG_FILE=$FOLLOWER_CONF
-		# The utilities carry no library path of their own (the arm programs do), and
-		# both arms' libraries are called libbarrett.so.3.0: the follower's comes first.
-		export LD_LIBRARY_PATH=/opt/barrett/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
-		case "$1" in
-		calzero) exec /opt/barrett/bin/bt-wam-zerocal ;;
-		calgravity) exec /opt/barrett/bin/bt-wam-gravitycal ;;
-		esac
-		echo "configuration:      $BARRETT_CONFIG_FILE$([ -r "$BARRETT_CONFIG_FILE" ] || echo '   MISSING')"
-		echo "pose lists:         $HOME/.barrett/calibration.conf -> $(readlink -f "$HOME/.barrett/calibration.conf")$([ -r "$HOME/.barrett/calibration.conf" ] || echo '   MISSING')"
-		echo "zero cal writes:    $(readlink -f "$HOME/.barrett")/calibration_data/wam7w/zerocal.conf"
-		echo "gravity cal writes: $(readlink -f "$HOME/.barrett")/calibration_data/wam7w/gravitycal.conf"
-		echo "there now:"; ls -la "$HOME/.barrett/calibration_data/wam7w/" 2>&1 | sed 's/^/   /'
-		echo "zerocal.conf now:";  sed 's/^/   /' "$HOME/.barrett/calibration_data/wam7w/zerocal.conf" 2>&1
-		local b lib bad=0
-		for b in /opt/barrett/bin/bt-wam-zerocal /opt/barrett/bin/bt-wam-gravitycal "$BIN/dynamics_excitation_legacy"; do
-			if [ ! -x "$b" ]; then
-				echo "program MISSING:    $b"; bad=1
-			elif ldd "$b" | grep -q "not found"; then
-				echo "program DOES NOT LOAD: $b"; ldd "$b" | grep "not found" | sed 's/^/   /'; bad=1
-			else
-				lib=$(ldd "$b" | awk '/libbarrett/ {print $3}')
-				echo "program:            $b"
-				[ "$lib" = /opt/barrett/lib/libbarrett.so.3.0 ] ||
-					{ echo "   WRONG LIBRARY: $lib (the follower's is /opt/barrett/lib/libbarrett.so.3.0)"; bad=1; }
-			fi
-		done
-		exit $bad ;;
-	excite)
-		# One excitation run of the follower (dynamics_excitation_legacy): J1-J4 on the
-		# Fourier trajectory for 60 s, the wrist held at zero; then straight up and home.
-		export BARRETT_CONFIG_FILE=$FOLLOWER_CONF
-		[ -n "$FOLLOWER_CPU" ] && [ -d "/sys/devices/system/cpu/cpu$FOLLOWER_CPU" ] && export EXCITATION_RT_CPU=$FOLLOWER_CPU
-		mkdir -p "$IN/excitation"
-		exec "$BIN/dynamics_excitation_legacy" "$IN/excitation/$2" ;;
+	cal-*|excite|j6|ident) cal_in_container "$@" ;;
+	build) build_in_container "$2" ;;
+	test) test_in_container ;;
+	options) exec "$BIN/$([ "$2" = leader ] && echo leader_wam8g || echo follower)" --help ;;
 	bag)
 		wait_master || exit 1
 		# shellcheck disable=SC2086
@@ -257,14 +173,51 @@ container_run() {
 }
 
 if [ "${1:-}" = _run ]; then
-	container_run "${2:-}" "${3:-}"
+	shift
+	container_run "$@"
+	exit
 fi
 
 # ---- on the host -----------------------------------------------------------
 
+# A path inside the container, as the host sees it.
+on_host() { local p=${1/#$IN\/wam_ws\/src\/wam_teleop/$PKG}; echo "${p/#$IN/$REPO}"; }
+
+# The container runs as root: give what it wrote to the owner of this folder.
+give_back() {
+	docker exec "$CONTAINER" chown -R --reference="$IN/wam" "$IN/config" "$(dirname "$FOLLOWER_CONF")" \
+		"$IN/wam_ws/src/wam_teleop/ident" "$IN/wam_ws/src/wam_teleop/src/lib" 2>/dev/null
+	local d
+	for d in excitation teleop_logs calibration_logs; do
+		[ -d "$REPO/$d" ] && docker exec "$CONTAINER" chown -R --reference="$IN/wam" "$IN/$d"
+	done
+	return 0
+}
+
+# Is any program on this computer moving an arm, in or out of the container? Looks for the
+# programs by name and for traffic on the CAN interfaces. Says what, and why it matters ($1).
+arms_free() {
+	local found i before now
+	found=$(pgrep -af "$P_ANY_ARM" | cut -c1-120)
+	if [ -z "$found" ]; then
+		for i in "$LEADER_CAN" "$FOLLOWER_CAN"; do
+			before=$(cat "/sys/class/net/$i/statistics/rx_packets" 2>/dev/null) || continue
+			sleep 0.3
+			now=$(cat "/sys/class/net/$i/statistics/rx_packets")
+			[ $((now - before)) -lt 100 ] || found="$i is busy: $(((now - before) * 10 / 3)) messages a second"
+		done
+	fi
+	[ -n "$found" ] || return 0
+	echo "An arm is in use: $found"
+	echo "Stop it first (wam stop for the teleop). ${1:-Only one program may use an arm.}"
+	return 1
+}
+
 container_up() { [ "$(docker inspect -f '{{.State.Running}}' "$CONTAINER" 2>/dev/null)" = true ]; }
 running() { container_up && docker exec "$CONTAINER" pgrep -f "$1" >/dev/null 2>&1; }
-saber_launcher() { pgrep -f "run_demo.py saber" >/dev/null 2>&1; }
+SABER_DISPLAY=${SABER_DISPLAY:-$HOME/projects/haptic-saber-display}   # another demo on the leader: wam saber
+P_LAUNCHER="run_demo.py saber|haptic-saber-display/run_on_odin.py"
+saber_launcher() { pgrep -f "$P_LAUNCHER" >/dev/null 2>&1; }
 session() { tmux has-session -t "$SESSION" 2>/dev/null; }
 pane_named() { tmux list-panes -s -t "$SESSION" -F '#{pane_id} #{@name}' 2>/dev/null | awk -v n="$1" '$2 == n { print $1 }'; }
 last_line() { tmux capture-pane -p -t "$1" | sed '/^[[:space:]]*$/d' | tail -n 1; }
@@ -334,7 +287,7 @@ saber_running() { saber_launcher || running "$P_SABER"; }
 ensure_container() {
 	container_up && return 0
 	echo "Starting the $CONTAINER container..."
-	docker start "$CONTAINER" >/dev/null || { echo "Cannot start $CONTAINER (docker ps -a)."; exit 1; }
+	docker start "$CONTAINER" >/dev/null || { echo "Cannot start $CONTAINER. ./install.sh makes it."; exit 1; }
 }
 
 # A CAN interface up at 1 Mbit/s; brings it up with sudo if it is down.
@@ -346,20 +299,12 @@ check_can() {
 		return 1
 	fi
 	if ! grep -q "[<,]UP[,>]" <<<"$info" || ! grep -q "bitrate 1000000 " <<<"$info"; then
-		# The installed script, or the one next to this launcher.
-		local init=/usr/local/bin/init_can.sh
-		[ -x "$init" ] || init=$REPO/init_can.sh
-		echo "$i ($arm) is not up at 1 Mbit/s; bringing it up (sudo $init):"
-		sudo "$init" "$i" || return 1
+		echo "$i ($arm) is not up at 1 Mbit/s; bringing it up (this asks for your password):"
+		sudo "$PKG/install/can_up.sh" "$i" || return 1
 		info=$(ip -details link show "$i")
 	fi
-	# The transmit queue. Linux's default is 10 frames, and a PCI/PCIe card (an
-	# SJA1000: one frame in the controller at a time) holds nothing more, so the
-	# 12th frame of a burst is dropped: send() fails with ENOBUFS in the arm
-	# program's control loop, which logs it and carries on without that frame.
-	# A PCAN-USB takes ten more into its USB requests, so the default is enough
-	# there. A cycle sends up to about ten (torques, position and sensor
-	# requests, the hand).
+	# Linux's default transmit queue of 10 frames is too short for a PCI/PCIe card: a cycle sends up
+	# to about ten frames at once, and the ones that do not fit are lost (ENOBUFS in the arm program).
 	local qlen
 	qlen=$(cat "/sys/class/net/$i/tx_queue_len" 2>/dev/null || echo 0)
 	if [ "$qlen" -lt "$CAN_TXQUEUELEN" ]; then
@@ -399,17 +344,24 @@ preflight() {
 		exit 1
 	fi
 	ensure_container
-	if running "$P_OTHER_ARM"; then
-		echo "Another arm program is running in the container:"
-		docker exec "$CONTAINER" pgrep -af "$P_OTHER_ARM"
-		exit 1
-	fi
+	arms_free || exit 1
 	local ok=0
 	if [ "$want" = teleop ]; then
-		check_can "$FOLLOWER_CAN" "P2 follower" || ok=1
+		check_can "$FOLLOWER_CAN" follower || ok=1
 	fi
-	check_can "$LEADER_CAN" "wam8g" || ok=1
+	check_can "$LEADER_CAN" leader || ok=1
 	[ $ok -eq 0 ] || exit 1
+	if [ "$want" = teleop ]; then
+		local arm wrong=""
+		for arm in leader follower; do
+			wrong+=$(cal_log check $arm "$(arm_folder $arm)" "$(arm_header $arm)" | sed 's/^/  /')
+		done
+		if [ -n "$wrong" ]; then
+			echo "Calibration:"
+			echo "$wrong"
+			ask "Start anyway?" || exit 1
+		fi
+	fi
 }
 
 new_pane() {  # new_pane name command [split args...]: prints the pane id
@@ -489,12 +441,17 @@ start_teleop() {
 }
 
 start_saber() {
+	if [ ! -f "$SABER_DISPLAY/run_on_odin.py" ]; then
+		echo "No saber launcher at $SABER_DISPLAY/run_on_odin.py (SABER_DISPLAY). Nothing was started."
+		exit 1
+	fi
 	preflight saber
-	local saber
-	saber=$(new_pane saber "$REPO/demos/saber.sh --robot canopen-wam8 --config $REPO/config/wam8g/default.conf $SABER_ARGS")
+	local saber options=""
+	[ $# -eq 0 ] || options=$(printf " %q" "$@")
+	saber=$(new_pane saber "cd $(printf %q "$SABER_DISPLAY") && /usr/bin/python3 run_on_odin.py$options")
 	tmux rename-window -t "$SESSION" saber
 	style_session
-	echo "Starting the saber: follow the home-position and Shift-Activate prompts."
+	echo "Starting the saber: put the headset on, then Shift-Activate when its pane asks."
 	attach
 }
 
@@ -559,13 +516,13 @@ stop_all() {
 		if [ -n "$left" ] || running "$P_ROSCORE" || running "$P_HAND" || running "$P_GRIPPER" || running "$P_BAG" || saber_launcher; then
 			echo "No wam session, but these still run in the container (closing a pane does not end them):"
 			container_up && docker exec "$CONTAINER" pgrep -af "$P_LEADER|$P_FOLLOWER|$P_SABER|$P_ROSCORE|$P_HAND|$P_GRIPPER|$P_BAG"
-			saber_launcher && pgrep -af "run_demo.py saber"
+			saber_launcher && pgrep -af "$P_LAUNCHER"
 			if [ -n "$left" ]; then
 				[ "$force" = --force ] || force_ok "$left" || return 1
 				kill_arm_programs || { echo "Could not stop:$(arm_programs_left)."; return 1; }
 			fi
 			stop_ros
-			saber_launcher && pkill -f "run_demo.py saber"
+			saber_launcher && pkill -f "$P_LAUNCHER"
 			echo "Stopped."
 		else
 			echo "Nothing is running."
@@ -621,8 +578,9 @@ stop_all() {
 		fi
 	fi
 	stop_ros
+	give_back
 	tmux kill-session -t "$SESSION" 2>/dev/null
-	saber_launcher && pkill -f "run_demo.py saber"
+	saber_launcher && pkill -f "$P_LAUNCHER"
 	local bag logs tlog
 	bag=$(ls -t "$REPO"/teleop_logs/teleop_*.bag 2>/dev/null | head -n 1)
 	tlog=$(ls -t "$REPO"/teleop_logs/teleop_*.tlog 2>/dev/null | head -n 1)
@@ -675,7 +633,7 @@ ft_zero() {
 		return 1
 	fi
 	if ! docker exec "$CONTAINER" pgrep -af "$P_FOLLOWER" | grep -q -- '--ft '; then
-		echo "The follower was started without --ft (FOLLOWER_EXTRA in wam_settings.sh): it is not reading the sensor."
+		echo "The follower was started without --ft (FOLLOWER_OPTIONS in wam_settings.sh): it is not reading the sensor."
 		return 1
 	fi
 	echo "Keep clear of the gripper ..."
@@ -750,7 +708,9 @@ joytest() {
 		return 1
 	fi
 	echo "Press the navigation controller's buttons (Ctrl-C ends)."
-	if [ "$GRIPPER" = robotiq ]; then
+	if [ "$GRIPPER" = robotiq ] && [[ "$GRIPPER_ARGS" = *triggers:=true* ]]; then
+		echo "L2: close the gripper. L1: open it. L1 + X: open it fully. L1 + Circle held 1 s: restart it."
+	elif [ "$GRIPPER" = robotiq ]; then
 		echo "L2 + stick: close/open the gripper. L2 + X: open it fully. L2 + Circle held 1 s: restart it."
 	else
 		echo "L2 + stick: the grasp. L2 + X: the hand's next spread pose."
@@ -828,88 +788,7 @@ show_log() {
 		[ -n "$latest" ] || { echo "No recordings in $REPO/teleop_logs (RECORD=native in wam_settings.sh)."; return 1; }
 		files=("${latest%_*}"_*.tlog)
 	fi
-	python3 "$REPO/wam_ws/src/wam_teleop/scripts/teleop_log.py" "${files[@]}"
-}
-
-# The gripper beyond the follower's force/torque sensor, fitted from a
-# recording made with `follower --ft log` (the given file, or the latest
-# follower recording) and written where FT_TOOL in wam_settings.sh points.
-ft_cal() {
-	local file=${1:-} stamp rc window
-	if [ -z "$file" ]; then
-		# No recording given: the follower makes one, moving by itself (follower --ft-cal).
-		if teleop_running || saber_running || running "$P_OTHER_ARM"; then
-			echo "An arm program is running: wam stop first (the calibration runs the follower alone)."
-			return 1
-		fi
-		ensure_container
-		check_can "$FOLLOWER_CAN" "P2 follower" || return 1
-		stamp=$(date +%Y%m%d_%H%M%S)
-		echo "The follower will move by itself (sync pose, then its wrist through the calibration poses)."
-		echo "Put it at home, Shift-Idle it so that the sensor is powered, and keep clear of the gripper."
-		docker exec -it "$CONTAINER" "$IN/wam" _run ftcal "$stamp"
-		rc=$?
-		file=$REPO/teleop_logs/ftcal_${stamp}_follower.tlog
-		if [ $rc -ne 0 ] || [ ! -s "$file" ]; then
-			echo "The calibration run did not finish (exit $rc): nothing was fitted."
-			return 1
-		fi
-	fi
-	# A recording of the calibration run is fitted where J7 is at the sync angle: turning J7 loads the
-	# sensor by itself (lib/ft_cal_poses.h); its other poses are then compared with the fit.
-	case "$(basename "$file")" in ftcal_*) window="--j7-window 0.1" ;; *) window= ;; esac
-	python3 "$REPO/wam_ws/src/wam_teleop/scripts/ft_tool_cal.py" "$file" -o "$REPO/$FT_TOOL" $window ${FT_ORIGIN_Z:+--origin-z "$FT_ORIGIN_Z"} &&
-		echo "Use it with FOLLOWER_EXTRA=\"--ft arm --ft-tool \$FT_TOOL_IN\" in wam_settings.sh (arm: J1-J4's force from the sensor; wrist, all: see docs/force-torque-sensor.md)."
-}
-
-# wam cal zero|gravity|excite NAME|check: the follower's own calibrations and its
-# excitation run. The arm moves by itself in all of them; nothing here activates it.
-follower_cal() {
-	local what=${1:-} name=${2:-} file
-	case "$what" in
-	zero|gravity|excite|check) ;;
-	*) echo "wam cal zero | gravity | excite NAME | check"; return 1 ;;
-	esac
-	ensure_container
-	if [ "$what" = check ]; then
-		docker exec "$CONTAINER" "$IN/wam" _run calcheck
-		return
-	fi
-	if [ "$what" = excite ]; then
-		if [ -z "$name" ]; then
-			echo "wam cal excite NAME (for example 1_warmup, then 2, 3, 4)"
-			return 1
-		fi
-		file=slax_$(date +%Y%m%d)_$name.dat
-		if [ -e "$REPO/excitation/$file" ]; then
-			echo "excitation/$file exists: choose another name."
-			return 1
-		fi
-	fi
-	if teleop_running || saber_running || running "$P_OTHER_ARM"; then
-		echo "An arm program is running: wam stop first (this runs the follower alone)."
-		return 1
-	fi
-	check_can "$FOLLOWER_CAN" "P2 follower" || return 1
-	case "$what" in
-	zero)
-		echo "Zero calibration of the follower. It moves BY ITSELF to two poses: the upper arm level with the"
-		echo "forearm straight up, and the whole arm straight up. Clear the space above and around it."
-		echo "Put it at home and Shift-Idle it; Shift-Activate when it asks. In each step: Enter moves the arm,"
-		echo "the arrow keys turn the joint (left/right choose the digit, up/down change it), Enter records it."
-		docker exec -it "$CONTAINER" "$IN/wam" _run calzero ;;
-	gravity)
-		echo "Gravity calibration of the follower. It moves BY ITSELF through nine poses all around the base"
-		echo "(the arm stretched forward and to both sides, low and high). Clear the whole workspace and do"
-		echo "not touch the arm; Ctrl-C cancels. Put it at home and Shift-Idle it first: it is zeroed again"
-		echo "at this start, so place it at home with care."
-		docker exec -it "$CONTAINER" "$IN/wam" _run calgravity ;;
-	excite)
-		echo "Excitation run of the follower: after Enter J1-J4 swing through large, fast motions for 60 s,"
-		echo "then the arm goes straight up and home. Clear the whole workspace; keep the E-stop at hand."
-		echo "The recording: excitation/$file"
-		docker exec -it "$CONTAINER" "$IN/wam" _run excite "$file" ;;
-	esac
+	python3 "$PKG/scripts/teleop_log.py" "${files[@]}"
 }
 
 # The start-up settings each arm program wrote (--quiet-start), newest start.
@@ -932,22 +811,64 @@ show_settings() {
 	done
 }
 
+usage() {
+	cat <<'TXT'
+Run
+  wam teleop            start both arms, the gripper and a recording
+  wam stop              end it (--force: kill what does not end)
+  wam attach            back into the running session (Ctrl-b d leaves it running)
+  wam status            what is running
+
+While it runs
+  wam pp on|off         plain position coupling on both arms, and back. The first thing to try if it feels wrong
+  wam 4c off|on         without the force channels, and back
+  wam ft-zero           zero the force sensor. Nothing may touch the gripper
+  wam gripper restart   restart the gripper (it drops what it holds). wam gripper status
+
+Look
+  wam check             is this computer ready, and what is missing
+  wam files             where the settings, calibrations, code and recordings are
+  wam settings          what both arms ran with at the last start
+  wam options leader    every option of an arm's program (or follower)
+  wam log               timing of the last recording
+  wam joytest           the controller's buttons as you press them
+
+Change
+  wam build             rebuild after changing code (wam build help). wam test checks it
+  wam cal               when the arms were calibrated, and what to redo (wam cal help)
+
+Settings: wam_settings.sh. More: docs/ in the folder that wam files shows.
+TXT
+}
+
 case "${1:-}" in
-cal) shift; follower_cal "$@" ;;
-settings) shift; show_settings "$@" ;;
 teleop) start_teleop ;;
-log) shift; show_log "$@" ;;
-ft-cal) shift; ft_cal "$@" ;;
+stop) stop_all "${2:-}" ;;
+attach) session && attach || echo "No wam session." ;;
+status) status ;;
+pp) position_position "${2:-}" ;;
+4c) four_channel "${2:-}" ;;
 ft-zero) ft_zero ;;
 gripper) shift; gripper_cmd "$@" ;;
-saber) start_saber ;;
-stop) stop_all "${2:-}" ;;
-status) status ;;
-attach) session && attach || echo "No wam session." ;;
+check) check_computer ;;
+files) show_files ;;
+settings) shift; show_settings "$@" ;;
+options)
+	case "${2:-}" in
+	leader|follower) ensure_container; docker exec "$CONTAINER" "$IN/wam" _run options "$2" ;;
+	*) echo "wam options leader, or wam options follower."; exit 1 ;;
+	esac ;;
+log) shift; show_log "$@" ;;
 joytest) joytest ;;
-4c) four_channel "${2:-}" ;;
-pp) position_position "${2:-}" ;;
-*)
-	sed -n '2,/^$/p' "$0" | sed 's/^# \{0,1\}//'
-	exit 1 ;;
+build) shift; build "$@" ;;
+test) run_tests ;;
+cal) shift; cal "$@" ;;
+ft-cal) shift; cal gripper "$@" ;;
+saber|sabre) shift; start_saber "$@" ;;
+study|wrist)
+	[ -f "$PKG/scripts/study_session.py" ] || { echo "The user study's scripts are not in $(short "$PKG")/scripts."; exit 1; }
+	if [ "$1" = wrist ]; then python3 "$PKG/scripts/study_session.py" --wrist "${2:-show}"
+	else shift; exec python3 "$PKG/scripts/study_session.py" --repo "$REPO" "$@"; fi ;;
+""|help|-h|--help) usage ;;
+*) echo "There is no wam $1."; echo; usage; exit 1 ;;
 esac
